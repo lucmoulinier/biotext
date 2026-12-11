@@ -1,340 +1,342 @@
-#include "tkBiotext.h"
-//#include "tkUnixInt.h"
-#include "tkFont.h"
-
-
-
-static const char *const encodingList[] = {
-  "iso8859-1", "jis0208", "jis0212", NULL
-};
-
 /*
- * The following structure represents a font family. It is assumed that all
- * screen fonts constructed from the same "font family" share certain
- * properties; all screen fonts with the same "font family" point to a shared
- * instance of this structure. The most important shared property is the
- * character existence metrics, used to determine if a screen font can display
- * a given Unicode character.
+ * tkBioMac.c --
  *
- * Under Unix, there are three attributes that uniquely identify a "font
- * family": the foundry, face name, and charset.
+ *	Platform layer of the biotext widget for TkAqua (macOS, Cocoa,
+ *	no X11).
+ *
+ *	Rewritten on 2026-11-20 (the previous file, a 2000s ATSUI-era
+ *	draft that referenced fields that no longer exist, is kept as
+ *	tkBioMac.c.bak_20261120).
+ *
+ *	Design: no direct CoreGraphics/CoreText call and no private
+ *	TkAqua header (tkMacOSXPrivate.h changes a lot between 8.6.11,
+ *	8.6.18 and 9.0). Everything goes through what TkAqua exports
+ *	through the stubs tables, the same way Tk's own widgets draw:
+ *	  - the Xlib emulation (tkIntXlibDecls.h): XCreateGC,
+ *	    XSetForeground, XFillRectangle, XFreeGC -- implemented by Tk
+ *	    with CoreGraphics in macosx/tkMacOSXDraw.c;
+ *	  - Tk_DrawChars, implemented with CoreText in
+ *	    macosx/tkMacOSXFont.c.
+ *	The drawable is the off-screen Pixmap created by BiotextDisplay()
+ *	(tkBiotext.c), copied to the window with XCopyArea; TkAqua takes
+ *	care of the "draw only inside -[NSView drawRect:]" rule of
+ *	macOS >= 10.14, exactly as for the canvas or text widgets.
+ *	Font handling follows win/tkBioWin.c: a Tk_Font built from
+ *	FontFamily/FontSize/FontWeight, stored in bioPtr->winFont.
  */
 
-#define FONTMAP_SHIFT		10
+#define NO_PROTOTYPE 1
+#include "../generic/tkBiotext.h"
 
-#define FONTMAP_PAGES		(1 << (sizeof(Tcl_UniChar)*8 - FONTMAP_SHIFT))
-#define FONTMAP_BITSPERPAGE	(1 << FONTMAP_SHIFT)
-
-typedef struct FontFamily {
-  struct FontFamily *nextPtr;	/* Next in list of all known font families. */
-  int refCount;		/* How many SubFonts are referring to this
-			 * FontFamily. When the refCount drops to
-			 * zero, this FontFamily may be freed. */
-  /*
-   * Key.
-   */
-
-  Tk_Uid foundry;		/* Foundry key for this FontFamily. */
-  Tk_Uid faceName;		/* Face name key for this FontFamily. */
-  Tcl_Encoding encoding;	/* Encoding key for this FontFamily. */
-
-  /*
-   * Derived properties.
-   */
-
-  int isTwoByteFont;		/* 1 if this is a double-byte font, 0
-				 * otherwise. */
-  char *fontMap[FONTMAP_PAGES];
-				/* Two-level sparse table used to determine
-				 * quickly if the specified character exists.
-				 * As characters are encountered, more pages
-				 * in this table are dynamically alloced. The
-				 * contents of each page is a bitmask
-				 * consisting of FONTMAP_BITSPERPAGE bits,
-				 * representing whether this font can be used
-				 * to display the given character at the
-				 * corresponding bit position. The high bits
-				 * of the character are used to pick which
-				 * page of the table is used. */
-} FontFamily;
+/* Number of characters measured to detect fractional advances. */
+#define PROBE_LEN 32
 
 /*
- * The following structure encapsulates an individual screen font. A font
- * object is made up of however many SubFonts are necessary to display a
- * stream of multilingual characters.
+ * Font actually used for drawing and metrics: the one built from
+ * FontFamily/FontSize/FontWeight by BiotextSetFont(), or the "-font"
+ * option as a fallback if that font could not be built.
  */
-
-typedef struct SubFont {
-  char **fontMap;		/* Pointer to font map from the FontFamily,
-				 * cached here to save a dereference. */
-  XFontStruct *fontStructPtr;	/* The specific screen font that will be used
-				 * when displaying/measuring chars belonging
-				 * to the FontFamily. */
-  FontFamily *familyPtr;	/* The FontFamily for this SubFont. */
-} SubFont;
-
-/*
- * The following structure represents Unix's implementation of a font object.
- */
-
-#define SUBFONT_SPACE		3
-#define BASE_CHARS		256
-
-typedef struct UnixFont {
-  TkFont font;		/* Stuff used by generic font package. Must be
-			 * first in structure. */
-  SubFont staticSubFonts[SUBFONT_SPACE];
-				/* Builtin space for a limited number of
-				 * SubFonts. */
-  int numSubFonts;		/* Length of following array. */
-  SubFont *subFontArray;	/* Array of SubFonts that have been loaded in
-				 * order to draw/measure all the characters
-				 * encountered by this font so far. All fonts
-				 * start off with one SubFont initialized by
-				 * AllocFont() from the original set of font
-				 * attributes. Usually points to
-				 * staticSubFonts, but may point to malloced
-				 * space if there are lots of SubFonts. */
-  SubFont controlSubFont;	/* Font to use to display control-character
-				 * expansions. */
-
-  Display *display;		/* Display that owns font. */
-  int pixelSize;		/* Original pixel size used when font was
-				 * constructed. */
-  TkXLFDAttributes xa;	/* Additional attributes that specify the
-			 * preferred foundry and encoding to use when
-			 * constructing additional SubFonts. */
-  int widths[BASE_CHARS];	/* Widths of first 256 chars in the base font,
-				 * for handling common case. */
-  int underlinePos;		/* Offset from baseline to origin of underline
-				 * bar (used when drawing underlined font)
-				 * (pixels). */
-  int barHeight;		/* Height of underline or overstrike bar (used
-				 * when drawing underlined or strikeout font)
-				 * (pixels). */
-} UnixFont;
-
-/*
- * The following structure and definition is used to keep track of the
- * alternative names for various encodings. Asking for an encoding that
- * matches one of the alias patterns will result in actually getting the
- * encoding by its real name.
- */
-
-typedef struct EncodingAlias {
-  const char *realName;	/* The real name of the encoding to load if
-			 * the provided name matched the pattern. */
-  const char *aliasPattern;	/* Pattern for encoding name, of the form that
-				 * is acceptable to Tcl_StringMatch. */
-} EncodingAlias;
-
-/*
- * Just some utility structures used for passing around values in helper
- * functions.
- */
-
-typedef struct FontAttributes {
-  TkFontAttributes fa;
-  TkXLFDAttributes xa;
-} FontAttributes;
-
-typedef struct ThreadSpecificData {
-  FontFamily *fontFamilyList; /* The list of font families that are
-			       * currently loaded. As screen fonts are
-			       * loaded, this list grows to hold information
-			       * about what characters exist in each font
-			       * family. */
-  FontFamily controlFamily;	/* FontFamily used to handle control character
-				 * expansions. The encoding of this FontFamily
-				 * converts UTF-8 to backslashed escape
-				 * sequences. */
-} ThreadSpecificData;
-static Tcl_ThreadDataKey dataKey;
-
-/*
- * The set of builtin encoding alises to convert the XLFD names for the
- * encodings into the names expected by the Tcl encoding package.
- */
-
-static EncodingAlias encodingAliases[] = {
-  {"gb2312-raw",	"gb2312*"},
-  {"big5",		"big5*"},
-  {"cns11643-1",	"cns11643*-1"},
-  {"cns11643-1",	"cns11643*.1-0"},
-  {"cns11643-2",	"cns11643*-2"},
-  {"cns11643-2",	"cns11643*.2-0"},
-  {"jis0201",		"jisx0201*"},
-  {"jis0201",		"jisx0202*"},
-  {"jis0208",		"jisc6226*"},
-  {"jis0208",		"jisx0208*"},
-  {"jis0212",		"jisx0212*"},
-  {"tis620",		"tis620*"},
-  {"ksc5601",		"ksc5601*"},
-  {"dingbats",	"*dingbats"},
-#ifdef WORDS_BIGENDIAN
-  {"unicode",		"iso10646-1"},
-#else
-  /*
-   * ucs-2be is needed if native order isn't BE.
-   */
-  {"ucs-2be",		"iso10646-1"},
-#endif
-  {NULL,		NULL}
-};
-
-
-
-void BiotextDrawAlignment(register Biotext *BiotextPtr, Drawable d) 
+static Tk_Font
+BiotextGetMacFont(Biotext *bioPtr)
 {
-  int hc, wc, LinesPerPage, ResPerPage, startXC;
-  int startYC, yP, xP, i, j, k;
-  Display *display = BiotextPtr->display;
-  Tk_Window tkwin = BiotextPtr->tkwin;
-  Colormap cmap;
-  int depth;
-
-  LinesPerPage = MIN(BiotextPtr->nbSeqs,BiotextPtr->heightChar);
-  ResPerPage   = MIN(BiotextPtr->lgSeqs,BiotextPtr->widthChar);
-  Tag *TM = BiotextPtr->TagMap;
-  char **SM = BiotextPtr->SeqMat;
-  int x, **ST = BiotextPtr->SeqT;
-
-  wc = BiotextPtr->charWidth;
-  hc = BiotextPtr->charHeight;
-  startXC = BiotextPtr->leftIndex;
-  startYC = BiotextPtr->topIndex;
-
-  xP = BiotextPtr->borderWidth+BiotextPtr->inset;
-  for (j=startXC;j<startXC+ResPerPage;j++) {
-    yP = BiotextPtr->borderWidth + BiotextPtr->inset + BiotextPtr->ascent;
-    for (i=startYC;i<startYC+LinesPerPage;i++) {
-      k = ST[i][j];
-      XDrawImageString(display, d, TM[k].gc, xP, yP, SM[i]+j, 1);
-      yP += hc;
-    }
-    xP += wc;
-  } 
-
-  return;
+    return (bioPtr->winFont != NULL) ? bioPtr->winFont : bioPtr->tkfont;
 }
 
 /*
  *--------------------------------------------------------------
  *
- * Tk_DrawImageString --
- *	Draw a character with a given color, and
- *      draws the underlying background of the bbox 
- *      containing those characters with a given 
- *      color.
+ * BiotextFontInfo --
+ *	Fill charWidth/charHeight/ascent/descent/lineHeight from the
+ *	current font, and decide whether runs of characters can be
+ *	drawn with a single Tk_DrawChars call (perCharDraw == 0).
  *
- * Results:
- *      None. 
- *
- * Side effects:
- *      None.      
+ *	CoreText places glyphs at their real, fractional advance (7.2 px
+ *	for Courier 12, for instance), whereas the widget grid uses the
+ *	integer charWidth. Drawing a run of 60 residues in one call would
+ *	then drift several pixels away from the colored cell backgrounds.
+ *	If PROBE_LEN characters do not measure exactly PROBE_LEN times the
+ *	width of one, every character is drawn on its own, at its grid
+ *	position.
  *
  *--------------------------------------------------------------
  */
 void
-Tk_DrawImageString(Display *display,
-		   Drawable d,
-		   Tk_Font tkfont,
-		   GC gc,
-		   int x, int y, 
-		   char *string,
-		   int length)
+BiotextFontInfo(register Biotext *bioPtr)
 {
-  XDrawImageString(display, d, gc, x, y, string, length);
+    Tk_FontMetrics fm;
+    Tk_Font tkfont = BiotextGetMacFont(bioPtr);
+    char probe[PROBE_LEN];
+    int w1;
 
-  return;
+    /* Called while the widget record is being built, before
+     * Tk_InitOptions() has set "-font": see the same guard in
+     * tkBioWin.c. Leave the metrics alone then. */
+    if (tkfont == NULL) {
+	return;
+    }
+
+    Tk_GetFontMetrics(tkfont, &fm);
+    w1 = Tk_TextWidth(tkfont, "M", 1);
+    if (w1 <= 0) {
+	w1 = 1;
+    }
+    memset(probe, 'M', PROBE_LEN);
+    bioPtr->perCharDraw = (Tk_TextWidth(tkfont, probe, PROBE_LEN) != PROBE_LEN * w1);
+
+    bioPtr->charWidth  = w1;
+    bioPtr->charHeight = fm.linespace;
+    bioPtr->ascent     = fm.ascent;
+    bioPtr->descent    = fm.descent;
+    bioPtr->lineHeight = fm.linespace;
+    return;
 }
 
+/*
+ *--------------------------------------------------------------
+ *
+ * BiotextSetFont --
+ *	Build the font from FontFamily, FontSize (pixels, as with Xft's
+ *	FC_PIXEL_SIZE, hence the negative size given to Tk) and
+ *	FontWeight, then update the metrics and the requested geometry.
+ *	On failure the previous font is kept (same policy as the Unix
+ *	and Windows versions) and the Tk error is left in interp.
+ *
+ *--------------------------------------------------------------
+ */
+int
+BiotextSetFont(register Biotext *bioPtr)
+{
+    Tcl_Interp *interp = bioPtr->interp;
+    Tcl_Obj *descObj;
+    Tk_Font newFont;
+    const char *weight;
+    int bdi;
 
+    if (bioPtr->tkwin != NULL && bioPtr->FontFamily != NULL) {
+	weight = (bioPtr->FontWeight != NULL && strcmp(bioPtr->FontWeight, "bold") == 0) ? "bold" : "normal";
+
+	/* Built as a Tcl list so that family names with spaces
+	 * ("Courier New", "Andale Mono") are passed as one element. */
+	descObj = Tcl_NewListObj(0, NULL);
+	Tcl_IncrRefCount(descObj);
+	Tcl_ListObjAppendElement(NULL, descObj, Tcl_NewStringObj(bioPtr->FontFamily, -1));
+	Tcl_ListObjAppendElement(NULL, descObj, Tcl_NewIntObj(-bioPtr->FontSize));
+	Tcl_ListObjAppendElement(NULL, descObj, Tcl_NewStringObj(weight, -1));
+	newFont = Tk_GetFont(interp, bioPtr->tkwin, Tcl_GetString(descObj));
+	Tcl_DecrRefCount(descObj);
+
+	if (newFont == NULL) {
+	    return TCL_ERROR;
+	}
+	/* Free the old font only once the new one is loaded. */
+	if (bioPtr->winFont != NULL) {
+	    Tk_FreeFont(bioPtr->winFont);
+	}
+	bioPtr->winFont = newFont;
+    }
+
+    if (BiotextGetMacFont(bioPtr) == NULL) {
+	return TCL_OK;
+    }
+    BiotextFontInfo(bioPtr);
+    bioPtr->font = Tk_FontId(BiotextGetMacFont(bioPtr));
+
+    if (bioPtr->tkwin != NULL) {
+	bdi = bioPtr->borderWidth + bioPtr->highlightWidth;
+	Tk_GeometryRequest(bioPtr->tkwin,
+		bioPtr->charWidth  * bioPtr->widthChar  + 2 * bdi,
+		bioPtr->charHeight * bioPtr->heightChar + 2 * bdi);
+    }
+    return TCL_OK;
+}
 
 /*
-  Hello !
+ * Colors: Tk pixel values (Tag.fg / Tag.bg, XColor.pixel) are used
+ * directly with XSetForeground, so nothing has to be converted.
+ */
+void
+Biotext_AssignMappingColors(register Biotext *bioPtr)
+{
+    return;
+}
 
-  I need help by a guru in ATSU/text drawing !
-  I'm porting an app written in C to Mac.
-  This app draws aligned protein sequences, i.e. a succession of letters (20 letters + '.'). Each letter has a foreground and a background color (F white fg, red bg). The font is ALWAYS the same for all characters and is a fixed font like Courier. My app consists in drawing a matrix of colored characters in a single font, the characters being drawn depend on the position of the scrollbars.
-  The inner drawing loop is someething like :
-  y=y0;
-  for (j=startY;j<startY+linesPerPage;j++) {
-  x=x0;
-  for (i=startX;i<startX+charsPerLine;i++) {
-  c  = T[j][i];
-  fg = FgColor[c];
-  bg = BgColor[c];
-  <DrawText(context, layout, c, fg, bg, x, y,font)>
-  }
-  }
+void
+Biotext_AssignTagColors(register Biotext *bioPtr, int k)
+{
+    return;
+}
 
-  The routines to draw text are :
-  Unix :
-  -with Xft enabled : 
-  XftDrawRect, XftDrawString8
-  -without Xft :
-  XDrawImageString
-  Windows :
-  - set drawable context SetBkColor(hdc,bg) , SetTextColor(hdc, fg)
-  - print text : TextOut(hdc,x, y, string, length)
+/*
+ *--------------------------------------------------------------
+ *
+ * DrawCells --
+ *	Draw "len" characters of "str" in consecutive grid cells starting
+ *	at pixel (x, y) (y = top of the cell): background cells in "bg",
+ *	glyphs in "fg". fillBg == 0 skips the background (the mapping
+ *	loop fills each cell itself).
+ *
+ *--------------------------------------------------------------
+ */
+static void
+DrawCells(Biotext *bioPtr, Drawable d, GC gc, Tk_Font tkfont,
+	  int fillBg, unsigned long fg, unsigned long bg,
+	  const char *str, int len, int x, int y)
+{
+    Display *display = bioPtr->display;
+    int wc = bioPtr->charWidth;
+    int i;
 
-  For sake of compatibility, I must use the ATSUI framework.
+    if (len <= 0) {
+	return;
+    }
+    if (fillBg) {
+	XSetForeground(display, gc, bg);
+	XFillRectangle(display, d, gc, x, y, (unsigned) (wc * len), (unsigned) bioPtr->lineHeight);
+    }
+    XSetForeground(display, gc, fg);
+    if (bioPtr->perCharDraw) {
+	for (i = 0; i < len; i++) {
+	    Tk_DrawChars(display, d, gc, tkfont, str + i, 1, x + i * wc, y + bioPtr->ascent);
+	}
+    } else {
+	Tk_DrawChars(display, d, gc, tkfont, str, len, x, y + bioPtr->ascent);
+    }
+}
 
-  Can someone explain me how to achieve this ?
-  - where goes the foreground/background color ? in the style or layout ?
-  - should I use ATSUDrawText ?
-  - where should I initialise the layout ?
+/*
+ *--------------------------------------------------------------
+ *
+ * BiotextDrawAlignment --
+ *	Draw the visible part of the alignment into "d" (the pixmap of
+ *	BiotextDisplay). Same structure as unix/tkBioUnix.c: plain
+ *	colors, or per-residue mapping colors, then tags on top.
+ *
+ *--------------------------------------------------------------
+ */
+void
+BiotextDrawAlignment(register Biotext *bioPtr, Drawable d)
+{
+    Display *display = bioPtr->display;
+    Tk_Font tkfont = BiotextGetMacFont(bioPtr);
+    GC gc;
+    int LinesPerPage, ResPerPage, nVisible;
+    int startXC, startYC, finXC, finYC;
+    int bdi, wc, hc, xP, yP, i, j, k, k0, lg, xP0;
+    unsigned long fg, bg;
 
-  Thanks for your help ! Please unserstand that I'm primarily a biologist, and that I can't learn all drawing API !! ;-)
+    int **MapSeq = bioPtr->MapSeq;
+    char **Seq   = bioPtr->SeqMat;
+    Tag *Map     = bioPtr->Mapping;
+    Tag *Tags    = bioPtr->Tags;
 
-  Luc 
+    if (tkfont == NULL || d == None) {
+	return;
+    }
 
-  Je cherche un gourou en ATSUI / dessin de texte !
-  Je porte mon appli sur Mac.
-  Cette appli dessine un alignement de séquence de protéines (je suis biologiste à la base), c.a.d une succession de lettres (20 + '.'). Chaque lettre a un foreground et un background (p.e. F fg=whte, bg=red). La fonte est TOUJOURS la même pour tous les caractères, et est toujours une fonte 'fixed' (comme Courier). Mon appli consiste donc à dessiner une matrices de caractères 
-  colorés dans une fonte unique, les caractères à écrire dépendants de la position des scrollbars.
-  Ma boucle interne de dessin ressemble à :
-  y=y0;
-  for (j=startY;j<startY+linesPerPage;j++) {
-  x=x0;
-  for (i=startX;i<startX+charsPerLine;i++) {
-  c  = T[j][i];
-  fg = FgColor[c];
-  bg = BgColor[c];
-  <DrawText(context, layout, c, fg, bg, x, y,font)>
-  }
-  }
+    bdi = bioPtr->borderWidth + bioPtr->highlightWidth;
+    wc  = bioPtr->charWidth;
+    hc  = bioPtr->lineHeight;
 
-  Les fonctions de bas niveau utilisées pour dessiner :
-  Unix :
-  -avec Xft : 
-  XftDrawRect, XftDrawString8
-  -sansXft :
-  XDrawImageString
-  Windows :
-  - set drawable context SetBkColor(hdc,bg) , SetTextColor(hdc, fg)
-  - print text : TextOut(hdc,x, y, string, length)
+    LinesPerPage = MIN(bioPtr->nbSeqs, bioPtr->heightChar);
+    ResPerPage   = MIN(bioPtr->lgSeqs, bioPtr->widthChar);
+    startXC = bioPtr->leftIndex;
+    finXC   = MIN(startXC + ResPerPage, bioPtr->lgSeqs);   /* exclusive */
+    startYC = bioPtr->topIndex;
+    finYC   = MIN(startYC + LinesPerPage, bioPtr->nbSeqs); /* exclusive */
+    nVisible = finXC - startXC;
+    if (nVisible <= 0 || finYC <= startYC) {
+	return;
+    }
 
-  Pour des questions de compatibilité, je suis obligé d'utiliser ATSU !!
+    /* Private scratch GC: the GCs returned by Tk_GetGC are shared and
+     * must not be modified with XSetForeground. */
+    gc = XCreateGC(display, d, 0, NULL);
+    if (gc == NULL) {
+	return;
+    }
 
-  Quelqu'un peut-il me guider pour écrire ma boucle ?
-  - où va les couleurs foreground et background ? dans un style ou un layout ?
-  - dois-je utiliser ATSUDrawText ?
-  - où dois-je initialiser le layout ?
+    if (! (bioPtr->flags & MAP_RESIDUES)) {
+	/*
+	 * No mapping: default foreground and background colors.
+	 */
+	fg = bioPtr->XfgColor ? bioPtr->XfgColor->pixel : Tk_3DBorderColor(bioPtr->fgBorder)->pixel;
+	bg = bioPtr->XbgColor ? bioPtr->XbgColor->pixel : Tk_3DBorderColor(bioPtr->bgBorder)->pixel;
+	yP = bdi;
+	for (i = startYC; i < finYC; i++) {
+	    DrawCells(bioPtr, d, gc, tkfont, 1, fg, bg, Seq[i] + startXC, nVisible, bdi, yP);
+	    yP += hc;
+	}
+    } else {
+	/*
+	 * Mapping: fill every cell with its own background, draw the
+	 * glyphs by runs of identical foreground color.
+	 */
+	yP = bdi;
+	for (i = startYC; i < finYC; i++) {
+	    xP0 = xP = bdi;
+	    lg  = 0;
+	    k0  = MapSeq[i][startXC];
+	    for (j = startXC; j < finXC; j++) {
+		k = MapSeq[i][j];
+		XSetForeground(display, gc, Map[k].bg);
+		XFillRectangle(display, d, gc, xP, yP, (unsigned) wc, (unsigned) hc);
+		if (Map[k].fg != Map[k0].fg) {
+		    DrawCells(bioPtr, d, gc, tkfont, 0, Map[k0].fg, 0, Seq[i] + j - lg, lg, xP0, yP);
+		    lg  = 0;
+		    xP0 = xP;
+		    k0  = k;
+		}
+		lg++;
+		xP += wc;
+	    }
+	    DrawCells(bioPtr, d, gc, tkfont, 0, Map[k0].fg, 0, Seq[i] + finXC - lg, lg, xP0, yP);
+	    yP += hc;
+	}
+    }
 
-  Merci de m'aider !! S'il vous plait, comprenez que je suis biologiste à la base, et que je ne peux pas apprendre toutes API !!
+    /*
+     * Tags on top. Coordinates of a tag: one list per sequence, each
+     * holding {c1 c2 c1 c2 ...} column ranges (inclusive). Unlike the
+     * Unix version, the visible window is taken as [start, fin[ and
+     * the cells are offset by the border (bdi) like the rest of the
+     * drawing, so a tag never overflows the last visible column nor
+     * reads past the end of a row.
+     */
+    if ((bioPtr->flags & TAG_ALIGNMENT) && (bioPtr->nbTags > 0)) {
+	int iTag, c1, c2, cs, ce;
+	Tcl_Size nelt, len;
+	Tcl_Obj *tagObj, *valObj, **eltObj;
 
-  Merci !!!
+	for (k = 0; k < bioPtr->nbTags; k++) {
+	    if (Tcl_ListObjIndex(NULL, bioPtr->listTags, k, &tagObj) != TCL_OK || tagObj == NULL
+		    || Tcl_GetIntFromObj(NULL, tagObj, &iTag) != TCL_OK) {
+		continue;
+	    }
+	    if (Tcl_ListObjGetElements(NULL, Tags[iTag].coords, &nelt, &eltObj) != TCL_OK) {
+		continue;
+	    }
+	    for (i = startYC; i < finYC && i < nelt; i++) {
+		if (Tcl_ListObjLength(NULL, eltObj[i], &len) != TCL_OK || len <= 0) {
+		    continue;
+		}
+		yP = bdi + (i - startYC) * hc;
+		for (j = 0; j + 1 < len; j += 2) {
+		    Tcl_ListObjIndex(NULL, eltObj[i], j, &valObj);
+		    if (Tcl_GetIntFromObj(NULL, valObj, &c1) != TCL_OK) continue;
+		    Tcl_ListObjIndex(NULL, eltObj[i], j + 1, &valObj);
+		    if (Tcl_GetIntFromObj(NULL, valObj, &c2) != TCL_OK) continue;
+		    cs = MAX(startXC, c1);
+		    ce = MIN(finXC - 1, c2);
+		    if (cs > ce) {
+			continue;
+		    }
+		    DrawCells(bioPtr, d, gc, tkfont, 1, Tags[iTag].fg, Tags[iTag].bg,
+			      Seq[i] + cs, ce - cs + 1, bdi + (cs - startXC) * wc, yP);
+		}
+	    }
+	}
+    }
 
-  Luc 
-
-
-
-*/
-
-
-
-
-
-
+    XFreeGC(display, gc);
+    return;
+}

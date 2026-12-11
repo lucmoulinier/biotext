@@ -456,7 +456,8 @@ BiotextDrawAlignment(register Biotext *bioPtr,
 	//fflush(stderr);
       }
       
-      for(i=0; i<nelt; i++) {
+      /* (2026-12-10) only the visible rows, see tkBioUnix.c */
+      for(i=MAX(0, startYCOri); i<nelt && i<=finYCOri; i++) {
 	/* Bug fix: same dead-store leak already found and fixed in the
 	 * Unix equivalent of this file (tkBioUnix.c) -- the
 	 * Tcl_NewListObj(0, NULL) result was immediately discarded and

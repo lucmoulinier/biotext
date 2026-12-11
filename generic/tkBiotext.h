@@ -3,6 +3,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "tcl.h"
 #include "tk.h"
 
@@ -243,12 +244,18 @@ typedef struct {
   /* font pour xft */
   XftFont *xftFont;
 #endif
-#ifdef WIN32
-  /* Windows font built from FontFamily/FontSize/FontWeight by
-   * BiotextSetFont (tkBioWin.c). Kept apart from tkfont, which is
-   * owned by the "-font" option and freed by Tk_FreeConfigOptions. */
+#if defined(WIN32) || defined(MAC_OSX_TK)
+  /* Windows/Aqua font built from FontFamily/FontSize/FontWeight by
+   * BiotextSetFont (tkBioWin.c, macos/tkBioMac.c). Kept apart from
+   * tkfont, which is owned by the "-font" option and freed by
+   * Tk_FreeConfigOptions. Same name on both platforms so that
+   * tkBioWin.c did not have to change when Aqua was added. */
   Tk_Font winFont;
 #endif
+  /* Aqua only (set by macos/tkBioMac.c, 0 elsewhere): the font has a
+   * fractional advance, so glyphs are drawn one by one on the
+   * integer charWidth grid instead of by runs. */
+  int perCharDraw;
 
   Tcl_Obj *tkfontPtr;
   /* Specification of the font */
@@ -336,6 +343,24 @@ typedef struct {
   Tcl_Obj *GroupList;
   int nbrGrps;
   int *SeqGrp;
+
+  /* (2026-12-10) kept at the end of the structure : the macos and win
+   * headers have their own copy of it.
+   * emptyRow : the empty list shared by every row of the tag
+   * coordinates that has no zone (one Tcl_Obj per row and per tag
+   * before : about 18 GB for 66 000 tags on 5 000 rows).
+   * tagHash : tag name -> index in Tags[], rebuilt when tagHashOk is 0
+   * (GetIndexOfTag was a linear search). */
+  Tcl_Obj *emptyRow;
+  Tcl_HashTable tagHash;
+  int tagHashInit;
+  int tagHashOk;
+  /* (2026-12-11) cachePm : the last drawing (cacheW x cacheH), copied back
+   * as it is on an Expose when nothing changed (CONTENT_CHANGED unset),
+   * e.g. when a window over the widget (a balloon) is destroyed. */
+  Pixmap cachePm;
+  int cacheW;
+  int cacheH;
 } Biotext;
 
 /*
@@ -349,6 +374,15 @@ void DumpSeqs(Biotext *bioPtr, char *title);
 void DumpCoordsTag(Biotext *bioPtr, char *titre);
 void DumpNullChar(Biotext *bioPtr);
 int GetIndexOfTag(register Biotext *bioPtr, char *tagName, int mapOrtag);
+Tcl_Obj *BiotextNewTagCoords(Biotext *bioPtr, int nrow);
+Tcl_Obj *BiotextRowCopy(Biotext *bioPtr, Tcl_Obj *rowObj);
+void BiotextInvalidateTagHash(Biotext *bioPtr);
+Tcl_Obj *BiotextNewTagCoords(Biotext *bioPtr, int nrow);
+Tcl_Obj *BiotextRowCopy(Biotext *bioPtr, Tcl_Obj *rowObj);
+void BiotextInvalidateTagHash(Biotext *bioPtr);
+Tcl_Obj *BiotextNewTagCoords(Biotext *bioPtr, int nrow);
+Tcl_Obj *BiotextRowCopy(Biotext *bioPtr, Tcl_Obj *rowObj);
+void BiotextInvalidateTagHash(Biotext *bioPtr);
 void BiotextRebuildTagTable(Biotext *bioPtr);
 void BiotextDrawAlignment(register Biotext *bioPtr, Drawable d);
 
@@ -617,6 +651,7 @@ int DLLEXPORT Biotext_Init(Tcl_Interp *interp);
 #define BIOTEXT_DELETED         0x40
 #define MAP_RESIDUES            0x80
 #define TAG_ALIGNMENT           0x100
+#define CONTENT_CHANGED         0x200   /* (2026-12-11) cachePm no longer shows the widget */
 
 
 static const char *const stateStrings[] = {

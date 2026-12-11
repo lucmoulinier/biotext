@@ -47,6 +47,12 @@
 !/tests/test_tag_insert_push.tcl
 !/tests/test_viewport.tcl
 !/tests/test_widget.tcl
+!/tests/aqua_run.tcl
+!/tests/aqua_visual.tcl
+!/tests/bench_scroll.tcl
+!/tests/test_tag_delete.tcl
+!/tests/test_tags_nombreux.tcl
+!/tests/test_cache_expose.tcl
 !/tests/test_biotext.c
 !/tests/test_biotext_min.h
 !/tests/tkBiotext_extracted_functions.c

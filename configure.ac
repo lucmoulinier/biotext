@@ -113,9 +113,14 @@ if test "${TEA_WINDOWINGSYSTEM}" = "x11"; then
 fi
 
 if test "${TEA_WINDOWINGSYSTEM}" = "aqua"; then
+    # Plain C since 2026-11-20: macos/tkBioMac.c only uses the Tk
+    # stubs (Xlib emulation + Tk_DrawChars), no Objective-C, no
+    # framework. MAC_OSX_TK is defined by TEA; X11/ and macosx/
+    # emulation headers come from TEA_PRIVATE_TK_HEADERS below.
+    # (Was: -DMAC_TK_COCOA -std=gnu99 -x objective-c -fobjc-gc,
+    # -framework Cocoa -framework Carbon; -fobjc-gc is rejected by
+    # current clang.)
     TEA_ADD_SOURCES([macos/tkBioMac.c])
-    TEA_ADD_CFLAGS([-DMAC_TK_COCOA -std=gnu99 -x objective-c -fobjc-gc])
-    TEA_ADD_LIBS([-framework Cocoa -framework Carbon])
 fi
 
 AC_SUBST(CLEANFILES)

@@ -591,3 +591,49 @@ debordait de sa ligne ; la plus longue fixe maintenant la longueur et les plus
 courtes sont completees par des gaps. Test : tests/test_index_hors_limites.sh
 (28 cas, chacun dans un wish ; 4 plantaient avant, Tcl 8.6 et 9).
 
+
+Bug n. 74 (2026-11-20, macOS Aqua) : la couche Aqua (macos/tkBioMac.c) etait
+inutilisable : brouillon de l'epoque ATSUI, qui utilisait des champs disparus
+(TagMap, SeqT), sans BiotextSetFont ni Biotext_Assign*Colors, et compile avec
+"-x objective-c -fobjc-gc" (refuse par clang). Reecrite en C pur avec l'API
+de Tk seulement (emulation Xlib + Tk_DrawChars, comme les widgets de Tk) ;
+police construite comme sous Windows (champ winFont). Si la police a une
+avance fractionnaire (Courier New 12 : 32 "M" = 231 px pour 8 px chacun), les
+lettres sont dessinees une par une pour rester dans leur case (perCharDraw).
+Les tags sont bornes a la zone visible (la version Unix peut deborder d'une
+colonne). "font metrics" renvoie les metriques du widget (avant : Tk 9 Aqua
+donnait width 10 au lieu de 8). Ancien fichier : macos/tkBioMac.c.bak_20261120.
+Tests : 52/52 en C, 159 OK dans les tests du widget, Tk 8.6.18 et 9.0.2 Aqua
+(tests/aqua_run.tcl) ; controle visuel : tests/aqua_visual.tcl.
+
+
+Bug n. 75 (2026-12-10, performances, test de charge d'Ordalie) : les tags
+etaient tres couteux en nombre. Chaque ligne sans zone de chaque tag avait sa
+propre liste vide (18 Go pour 66 000 tags sur 5 000 lignes) : une liste vide
+partagee (emptyRow). GetIndexOfTag cherchait le nom en parcourant tous les
+tags : table de hachage (tagHash). Le dessin parcourait toutes les lignes de
+chaque tag (2,5 s par pas de defilement) : seulement les lignes visibles
+(unix, win ; deja le cas sous Aqua). "tag remove" perdait des objets.
+Test : tests/test_tags_nombreux.tcl.
+
+Bug n. 76 (2026-12-10) : BiotextDeleteRows recopiait les lignes suivantes
+caractere par caractere et perdait les coordonnees des tags (couper 4 500
+lignes sur 5 000 : 53 s) : decalage des pointeurs, coordonnees modifiees sur
+place. "tag delete" reconstruisait la liste d'ordre sans liberer l'ancienne a
+chaque tag (Ordalie tue en masquant une feature de 65 000 tags) ; plusieurs
+noms : une seule passe ; un nom absent : erreur et rien n'est supprime.
+Test : tests/test_tag_delete.tcl.
+
+Bug n. 77 (2026-12-11) : "tag names <index>" lisait toutes les lignes de chaque
+tag alors que seule la ligne de l'index peut correspondre (0,8 s pour 20 000
+tags, a chaque mouvement de la souris dans Ordalie : bulle des features). Une
+seule ligne lue, les lignes sans zone (emptyRow) sautees : 20 ms pour
+100 000 tags.
+
+Bug n. 78 (2026-12-11) : a chaque Expose (une fenetre posee sur le widget puis
+retiree, comme la bulle d'Ordalie), tout etait redessine (530 a 630 ms pour
+5 000 lignes). L'image du dernier dessin est gardee (cachePm) et recopiee si
+rien n'a change depuis (CONTENT_CHANGED, mis par BiotextEventuallyRedraw) :
+6,5 ms. Pas sous Aqua (TK_NO_DOUBLE_BUFFERING defini par Tk). "clean" ne
+demandait pas de redessin : l'ancien alignement restait affiche jusqu'au
+changement suivant. Test : tests/test_cache_expose.tcl.

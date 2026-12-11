@@ -20,6 +20,8 @@
  */
 
 #include "tkBiotext.h"
+static void BiotextSetListTags(Biotext *bioPtr, Tcl_Obj *newObj);
+static void BiotextExposeRedraw(Biotext *bioPtr);
 
 //#define DEF_TEXT_FONT "TkFixedFont"
 #define DEF_TEXT_FONT "Courier-24:normal"
@@ -250,6 +252,10 @@ BiotextObjCmd(ClientData clientData,
     bioPtr->nbTagsAlloc   = 0;
     bioPtr->listTags      = Tcl_NewListObj(0, NULL);
     bioPtr->Lock          = 1;
+    bioPtr->emptyRow      = Tcl_NewListObj(0, NULL);
+    Tcl_IncrRefCount(bioPtr->emptyRow);
+    bioPtr->tagHashInit   = 0;
+    bioPtr->tagHashOk     = 0;
 
     /* Set font, get font characteristics */
 #ifdef USE_XFT
@@ -798,7 +804,8 @@ BiotextObjEventProc(ClientData clientData,	/* Information about window. */
 	break;
     case Expose:
 	bioPtr->flags |= UPDATE_SCROLLBAR;
-	BiotextEventuallyRedraw(bioPtr);
+	/* (2026-12-11) nothing changed : BiotextDisplay copies cachePm */
+	BiotextExposeRedraw(bioPtr);
 	break;
     case ConfigureNotify:
 	/*
@@ -886,6 +893,10 @@ BiotextDeletedProc(clientData)
 
     /* 2. Free graphics ressources : X11 and Xft */
     if (bioPtr->display != NULL) {
+        if (bioPtr->cachePm != None) {
+            Tk_FreePixmap(bioPtr->display, bioPtr->cachePm);
+            bioPtr->cachePm = None;
+        }
 #ifdef USE_XFT
         if (bioPtr->xftFont != NULL) {
             XftFontClose(bioPtr->display, bioPtr->xftFont);
@@ -894,7 +905,7 @@ BiotextDeletedProc(clientData)
         XftColorFree(bioPtr->display, Tk_Visual(tkwin), Tk_Colormap(tkwin), &bioPtr->fgColor);
         XftColorFree(bioPtr->display, Tk_Visual(tkwin), Tk_Colormap(tkwin), &bioPtr->bgColor);
 #endif
-#ifdef WIN32
+#if defined(WIN32) || defined(MAC_OSX_TK)
         if (bioPtr->winFont != NULL) {
             Tk_FreeFont(bioPtr->winFont);
             bioPtr->winFont = NULL;
@@ -956,6 +967,10 @@ BiotextDeletedProc(clientData)
 
     /* 6. Free Tcl objects, reference counters */
     if (bioPtr->listTags != NULL) Tcl_DecrRefCount(bioPtr->listTags);
+    if (bioPtr->emptyRow != NULL) Tcl_DecrRefCount(bioPtr->emptyRow);
+    if (bioPtr->tagHashInit) Tcl_DeleteHashTable(&bioPtr->tagHash);
+    bioPtr->tagHashInit = 0;
+    bioPtr->tagHashOk = 0;
     if (bioPtr->listTagsCache != NULL) Tcl_DecrRefCount(bioPtr->listTagsCache);
     if (bioPtr->GroupList != NULL) Tcl_DecrRefCount(bioPtr->GroupList);
 
@@ -993,8 +1008,20 @@ BiotextDeletedProc(clientData)
  *----------------------------------------------------------------------
  */
 static void
+BiotextExposeRedraw(register Biotext *bioPtr)
+{
+    if ((bioPtr->flags & REDRAW_PENDING) || (bioPtr->flags & BIOTEXT_DELETED) || (bioPtr->tkwin == NULL) || ! Tk_IsMapped(bioPtr->tkwin)) {
+	return;
+    }
+    bioPtr->flags |= REDRAW_PENDING;
+    Tcl_DoWhenIdle(BiotextDisplay, bioPtr);
+}
+
+static void
 BiotextEventuallyRedraw(register Biotext *bioPtr) 
 {
+    /* (2026-12-11) every change of what is shown comes here */
+    bioPtr->flags |= CONTENT_CHANGED;
     if ((bioPtr->flags & REDRAW_PENDING) || (bioPtr->flags & BIOTEXT_DELETED) || (bioPtr->tkwin == NULL) || ! Tk_IsMapped(bioPtr->tkwin)) {
 	return;
     }
@@ -1071,7 +1098,27 @@ BiotextDisplay(ClientData clientData)
      * Create a pixmap for doublebuffering if necessary.
      */
 #ifndef TK_NO_DOUBLE_BUFFERING
-    pm = Tk_GetPixmap(display, Tk_WindowId(tkwin), Tk_Width(tkwin), Tk_Height(tkwin), DefaultDepthOfScreen(Tk_Screen(tkwin)));
+    /* (2026-12-11) nothing changed since the last drawing (an Expose) :
+     * copy it back instead of drawing again every visible tag. Not on
+     * Aqua : Tk defines TK_NO_DOUBLE_BUFFERING there (tkMacOSXPort.h),
+     * all the drawing is done in the window, as before. */
+    if (! (bioPtr->flags & CONTENT_CHANGED) && bioPtr->cachePm != None && bioPtr->gc != NULL
+	&& bioPtr->cacheW == Tk_Width(tkwin) && bioPtr->cacheH == Tk_Height(tkwin)) {
+	XCopyArea(display, bioPtr->cachePm, Tk_WindowId(tkwin), bioPtr->gc, 0, 0, (unsigned) Tk_Width(tkwin), (unsigned) Tk_Height(tkwin), 0, 0);
+	XFlush(display);
+	return;
+    }
+    bioPtr->flags &= ~CONTENT_CHANGED;
+    if (bioPtr->cachePm != None && (bioPtr->cacheW != Tk_Width(tkwin) || bioPtr->cacheH != Tk_Height(tkwin))) {
+	Tk_FreePixmap(display, bioPtr->cachePm);
+	bioPtr->cachePm = None;
+    }
+    if (bioPtr->cachePm == None) {
+	bioPtr->cachePm = Tk_GetPixmap(display, Tk_WindowId(tkwin), Tk_Width(tkwin), Tk_Height(tkwin), DefaultDepthOfScreen(Tk_Screen(tkwin)));
+	bioPtr->cacheW = Tk_Width(tkwin);
+	bioPtr->cacheH = Tk_Height(tkwin);
+    }
+    pm = bioPtr->cachePm;
     d = pm;
 #else
     d = Tk_WindowId(tkwin);
@@ -1114,7 +1161,7 @@ BiotextDisplay(ClientData clientData)
 	 * not defined in normal builds, but worth being correct. */
 #ifndef TK_NO_DOUBLE_BUFFERING
 	XCopyArea(display, pm, Tk_WindowId(tkwin), bioPtr->gc, 0, 0, (unsigned) Tk_Width(tkwin), (unsigned) Tk_Height(tkwin), 0, 0);
-	Tk_FreePixmap(display, pm);
+	/* pm (cachePm) is kept */
 	/*
 	 * Force the copy out to the X server right away instead of
 	 * leaving it sitting in Xlib's client-side output buffer.
@@ -1170,7 +1217,7 @@ BiotextDisplay(ClientData clientData)
     //GC newgc = bioPtr->gc;
     //XChangeGC(display, newgc, GCForeground, &gcValues);
     XCopyArea(display, pm, Tk_WindowId(tkwin), bioPtr->gc, 0, 0, (unsigned) Tk_Width(tkwin), (unsigned) Tk_Height(tkwin), 0, 0);
-    Tk_FreePixmap(display, pm);
+    /* pm (cachePm) is kept */
     /*
      * See the comment on the XFlush() call above (empty-widget case):
      * force this copy out to the X server immediately rather than
@@ -1883,7 +1930,8 @@ BiotextSequencesCmd(Biotext *bioPtr,
 	}
 	bioPtr->nbTagsAlloc = 0;
 	bioPtr->nbTags = 0;
-	bioPtr->listTags = Tcl_NewListObj(0, NULL);
+	BiotextInvalidateTagHash(bioPtr);
+	BiotextSetListTags(bioPtr, Tcl_NewListObj(0, NULL));
 	bioPtr->SeqMat = NULL;
 	bioPtr->MapSeq = NULL;
 	/* do NOT put nbMapping to zero ! 
@@ -3032,6 +3080,13 @@ BiotextDelcharsCmd(register Biotext *bioPtr,
 		    tmpObj = Tcl_DuplicateObj(rowObj[j]);
 		    Tcl_ListObjGetElements(interp, tmpObj, &nvalSz, &valObj);
 		    nval = (int)nvalSz;
+		    if (nval == 0) {
+			/* (2026-12-10) empty row : the shared empty list
+			 * (tmpObj, refCount 0, is freed) */
+			Tcl_DecrRefCount(tmpObj);
+			Tcl_ListObjAppendElement(interp, newCoordsObj, bioPtr->emptyRow);
+			continue;
+		    }
 		    newRowObj = Tcl_NewListObj(0, NULL);
 		    for (v=0; v<nval; v+=2) {
 			Tcl_GetIntFromObj(interp, valObj[v], &start);
@@ -3415,8 +3470,8 @@ BiotextInsertRows(register Biotext *bioPtr,
 	tmpObj = Tcl_NewListObj(0, NULL);
 	Tcl_Obj *tmpObj3[count];
 	for (i=0; i<count; i++) {
-	    Tcl_ListObjAppendElement(NULL, tmpObj, Tcl_NewListObj(0, NULL));
-	    tmpObj3[i] = Tcl_NewListObj(0, NULL);
+	    Tcl_ListObjAppendElement(NULL, tmpObj, bioPtr->emptyRow);
+	    tmpObj3[i] = bioPtr->emptyRow;
 	}
     
 	for (i=0; i<bioPtr->nbTags; i++) {
@@ -3721,7 +3776,7 @@ BiotextDeleteCols(register Biotext *bioPtr,
 		    Tcl_ListObjAppendElement(interp, newRowObj, Tcl_NewIntObj(stop));
 		}
 	    }
-	    Tcl_ListObjAppendElement(interp, newCoordsObj, Tcl_DuplicateObj(newRowObj));
+	    Tcl_ListObjAppendElement(interp, newCoordsObj, BiotextRowCopy(bioPtr, newRowObj));
 	}
 	bioPtr->Tags[i].coords = Tcl_DuplicateObj(newCoordsObj);
     }
@@ -3756,38 +3811,51 @@ BiotextDeleteRows(register Biotext *bioPtr,
 		  int index) 
 {
     Tcl_Interp *interp = bioPtr->interp;
-    int i, j, k, nbs;
+    int k, nbs;
     Tcl_Obj *coordsObj;
   
     nbs = bioPtr->nbSeqs;
-    for (i=index; i<nbs-1; i++) {
-	bioPtr->SeqGrp[i] = bioPtr->SeqGrp[i+1];
-	strcpy(bioPtr->SeqMat[i], bioPtr->SeqMat[i+1]);
+    /* Performance: the rows after the deleted one used to be copied
+     * one by one (strcpy of the sequence and, with a mapping, one int
+     * per column), for each deleted row : cutting 4500 rows of 50000
+     * columns took 53 s. The deleted row is freed and the row pointers
+     * are shifted instead. */
+    ckfree((char *)bioPtr->SeqMat[index]);
+    if (bioPtr->nbMapping > 0) {
+	ckfree((char *)bioPtr->MapSeq[index]);
+    }
+    if (index < nbs-1) {
+	memmove(&bioPtr->SeqMat[index], &bioPtr->SeqMat[index+1],
+		(size_t)(nbs-1-index)*sizeof(char *));
+	memmove(&bioPtr->SeqGrp[index], &bioPtr->SeqGrp[index+1],
+		(size_t)(nbs-1-index)*sizeof(int));
 	if (bioPtr->nbMapping > 0) {
-	    for (j=0; j<bioPtr->lgSeqs; j++) {
-		bioPtr->MapSeq[i][j] = bioPtr->MapSeq[i+1][j];
-	    }
+	    memmove(&bioPtr->MapSeq[index], &bioPtr->MapSeq[index+1],
+		    (size_t)(nbs-1-index)*sizeof(int *));
 	}
     }
 
+    /* Bug fix (memory leak, performance): each tag's coords were
+     * duplicated twice and neither the old list nor the intermediate
+     * copy was freed. The row is now removed in place (the coords are
+     * owned by the widget only, never returned as they are). */
     if (bioPtr->Tags != NULL) {
 	for(k=0; k<bioPtr->nbTags; k++) {
-	    coordsObj = Tcl_DuplicateObj(bioPtr->Tags[k].coords);
+	    coordsObj = bioPtr->Tags[k].coords;
+	    if (coordsObj == NULL) {
+		continue;
+	    }
+	    if (Tcl_IsShared(coordsObj)) {
+		Tcl_Obj *dupObj = Tcl_DuplicateObj(coordsObj);
+		Tcl_DecrRefCount(coordsObj);
+		coordsObj = dupObj;
+		bioPtr->Tags[k].coords = coordsObj;
+	    }
 	    Tcl_ListObjReplace(interp, coordsObj, index, 1, 0, NULL);
-	    bioPtr->Tags[k].coords = Tcl_DuplicateObj(coordsObj);
 	}
     }
 
-    /* Bug fix (memory leak): after the shift loop above, the buffers at
-     * the old last row index (nbs-1) still hold their own allocation
-     * (a duplicate of the row before them); nothing else points to it
-     * anymore once the pointer arrays are shrunk below. Free them here
-     * before shrinking bioPtr->SeqMat / bioPtr->MapSeq, otherwise this
-     * allocation is silently leaked on every row deletion. */
-    ckfree((char *)bioPtr->SeqMat[nbs-1]);
-    if (bioPtr->nbMapping > 0) {
-	ckfree((char *)bioPtr->MapSeq[nbs-1]);
-    }
+    /* (the deleted row was freed above) */
 
     bioPtr->nbSeqs -= 1;
   
@@ -4474,7 +4542,7 @@ BiotextCopyCmd(register Biotext *bioPtr,
 {
     int nseq, i, val;
     Tcl_Size nseqSz;
-    Tcl_Obj **OIdx, **newIdx, *evalObj, *resObj;
+    Tcl_Obj **OIdx, **newIdx, *evalObj, *resObj, *sortObj;
 
     if (objc != 3) {
 	Tcl_WrongNumArgs(interp, 2, objv, " copy <index-list>");
@@ -4500,9 +4568,14 @@ BiotextCopyCmd(register Biotext *bioPtr,
 	return TCL_ERROR;
     }
   
-    resObj = Tcl_NewListObj(0, NULL);
-    resObj = Tcl_GetObjResult(interp);
-    Tcl_ListObjGetElements(interp, resObj, &nseqSz, &OIdx);
+    /* Bug fix (2026-12-09): the sorted list is the interpreter
+     * result ; Tcl_ResetResult freed it, and its elements (OIdx) were
+     * read afterwards : use after free, crash when more than about
+     * 1000 rows are copied (Cut of many sequences). Keep a reference
+     * until the indexes are read. */
+    sortObj = Tcl_GetObjResult(interp);
+    Tcl_IncrRefCount(sortObj);
+    Tcl_ListObjGetElements(interp, sortObj, &nseqSz, &OIdx);
     nseq = (int)nseqSz;
     Tcl_ResetResult(interp);
 
@@ -4515,7 +4588,9 @@ BiotextCopyCmd(register Biotext *bioPtr,
 	Tcl_GetIntFromObj(NULL, OIdx[i], &val);
 	Tcl_ListObjAppendElement(NULL, resObj, Tcl_NewIntObj(val - 1));
     }
+    Tcl_DecrRefCount(sortObj);
 
+    Tcl_IncrRefCount(resObj);
     Tcl_ListObjGetElements(NULL, resObj, &nseqSz, &newIdx);
     nseq = (int)nseqSz;
   
@@ -4525,6 +4600,7 @@ BiotextCopyCmd(register Biotext *bioPtr,
      */
     BiotextInitBuffer(bioPtr, nseq);
     BiotextCopySeqsToBuffer(bioPtr, nseq, newIdx);
+    Tcl_DecrRefCount(resObj);
     //DumpCache(bioPtr, "end of Copycmd");
     return TCL_OK;
 }
@@ -4768,7 +4844,7 @@ BiotextPasteCmd(register Biotext *bioPtr,
 	nelt = (int)neltSz;
 	tmpObj = Tcl_NewListObj(0, NULL);
 	for (j=nelt-1; j>=0; j--) {
-	    Tcl_ListObjAppendElement(interp, tmpObj, Tcl_DuplicateObj(eltObj[j]));
+	    Tcl_ListObjAppendElement(interp, tmpObj, BiotextRowCopy(bioPtr, eltObj[j]));
 	}
 	Tcl_ListObjGetElements(interp, tmpObj, &neltSz, &tmpObj3);
 	nelt = (int)neltSz;
@@ -4843,7 +4919,13 @@ BiotextFontCmd(register Biotext *bioPtr,
 	    Tcl_Obj *resObj;
 	    resObj = Tcl_NewListObj(0, NULL);
 
-#if USE_XFT
+/* Aqua (2026-11-20): the #else branch below asks Tk for
+ * "font metrics {family size weight}" with a POSITIVE size (points),
+ * whereas the font really used (macos/tkBioMac.c) is built in pixels
+ * (negative size); under Tk 9 Aqua the two differ (width 10 instead
+ * of 8 for Courier 12). Report the widget's own metrics instead, as
+ * the Xft version does. */
+#if defined(USE_XFT) || defined(MAC_OSX_TK)
 	    Tcl_ListObjAppendElement(interp, resObj, Tcl_NewStringObj("-ascent",-1));
 	    Tcl_ListObjAppendElement(interp, resObj, Tcl_NewIntObj(bioPtr->ascent));
 	    Tcl_ListObjAppendElement(interp, resObj, Tcl_NewStringObj("-descent",-1));
@@ -5016,8 +5098,10 @@ BiotextFontCmd(register Biotext *bioPtr,
 		//fprintf(stderr,"failed big script !\n");
 	    }
 	    fontList = Tcl_GetObjResult(interp);
+	    Tcl_IncrRefCount(fontList);
 	    Tcl_ResetResult(interp);
 	    Tcl_SetObjResult(interp, fontList);
+	    Tcl_DecrRefCount(fontList);
 		
 	    return TCL_OK;
 #endif
@@ -5346,6 +5430,7 @@ BiotextCleanCmd(register Biotext *bioPtr,
     ckfree((char *)bioPtr->Tags);
     bioPtr->Tags = NULL;
     bioPtr->nbTags = 0;
+    BiotextInvalidateTagHash(bioPtr);
     /* Bug fix (found via unit testing): nbTagsAlloc was never reset
      * here (this was already true in the original, unpatched code,
      * not something introduced by the earlier leak fix above). The
@@ -5367,7 +5452,7 @@ BiotextCleanCmd(register Biotext *bioPtr,
      * never reached the new tags appended at the end (Ordalie
      * annotations Anno_* neither displayed nor hidden after a reload).
      * Same reset as in the "tag delete" of all the tags. */
-    bioPtr->listTags = Tcl_NewListObj(0, NULL);
+    BiotextSetListTags(bioPtr, Tcl_NewListObj(0, NULL));
 
     /* desallocate mapping */
     /* Bug fix: same leak pattern as above, for the residue mapping
@@ -5394,7 +5479,13 @@ BiotextCleanCmd(register Biotext *bioPtr,
 
     /* desallocate cache buffers */
     BiotextInitBuffer(bioPtr, 0);
-      
+
+    /* (2026-12-11) the widget was not redrawn : the old alignment stayed
+     * on the screen until the next change (or Expose, which now copies
+     * the last drawing back). */
+    bioPtr->flags |= UPDATE_SCROLLBAR;
+    BiotextEventuallyRedraw(bioPtr);
+
     return;
 };
 
@@ -5914,7 +6005,7 @@ BiotextPushInSeq(register Biotext *bioPtr,
 		 * eltObj[k] here is already ours to read from freely; it
 		 * just doesn't need an extra, unmatched release. */
 		for (k=0; k<nelt; k++) {
-		    Tcl_ListObjAppendElement(NULL, newCoordsObj, Tcl_DuplicateObj(eltObj[k]));
+		    Tcl_ListObjAppendElement(NULL, newCoordsObj, BiotextRowCopy(bioPtr, eltObj[k]));
 		}
 		bioPtr->Tags[iTag].coords = Tcl_DuplicateObj(newCoordsObj);
 		Tcl_DecrRefCount(newCoordsObj);
@@ -6082,7 +6173,7 @@ BiotextInitBuffer(register Biotext *bioPtr,
 
 	tmpObj = Tcl_NewListObj(0, NULL);
 	for(k=0; k<nseq; k++) {
-	    Tcl_ListObjAppendElement(interp, tmpObj, Tcl_NewListObj(0, NULL));
+	    Tcl_ListObjAppendElement(interp, tmpObj, bioPtr->emptyRow);
 	}
 	for (i=0; i<bioPtr->nbTags; i++) {
 	    Tcl_ListObjIndex(interp, bioPtr->listTagsCache, i, &tagObj);
@@ -6160,7 +6251,7 @@ BiotextCopySeqsToBuffer(register Biotext *bioPtr,
 	    for (i=0; i<nseqs; i++) {
 		Tcl_GetIntFromObj(interp, OIdx[i], &idx);
 		Tcl_ListObjIndex(interp, bioPtr->Tags[iTag].coords, idx, &tmpObj);
-		Tcl_ListObjAppendElement(interp, coordsObj, Tcl_DuplicateObj(tmpObj));
+		Tcl_ListObjAppendElement(interp, coordsObj, BiotextRowCopy(bioPtr, tmpObj));
 	    }
 	    bioPtr->TagsCache[iTag].coords = Tcl_DuplicateObj(coordsObj);
 
@@ -6227,6 +6318,22 @@ BiotextAddColsToBufferSeqs(register Biotext *bioPtr,
 }
 
 
+/*
+ * (2026-12-10) BiotextSetListTags : replaces the display order list of
+ * the tags, freeing the old one (owned by the widget, refcount 0). It
+ * was simply overwritten : the old list was leaked at each "tag delete"
+ * (one list of all the tags per deleted tag : tens of GB to delete
+ * 65000 tags one by one), "tag raise", "clean" and "sequences".
+ */
+static void
+BiotextSetListTags(Biotext *bioPtr, Tcl_Obj *newObj)
+{
+    if (bioPtr->listTags != NULL && bioPtr->listTags != newObj) {
+	Tcl_DecrRefCount(bioPtr->listTags);
+    }
+    bioPtr->listTags = newObj;
+}
+
 void
 BiotextRebuildTagTable(Biotext *bioPtr) {
     Tcl_Interp *interp = bioPtr->interp;
@@ -6285,25 +6392,132 @@ BiotextRebuildTagTable(Biotext *bioPtr) {
     bioPtr->Tags = newTags;
     bioPtr->nbTags = len;
     bioPtr->nbTagsAlloc = len;
+    BiotextInvalidateTagHash(bioPtr);
 
-    bioPtr->listTags = Tcl_NewListObj(0, NULL);
+    BiotextSetListTags(bioPtr, Tcl_NewListObj(0, NULL));
     for(i=0; i<len; i++) {
 	Tcl_ListObjIndex(interp, nameObj, i, &tagObj);
 	iTag = GetIndexOfTag(bioPtr, Tcl_GetString(tagObj), 1);
 	Tcl_ListObjAppendElement(interp, bioPtr->listTags, Tcl_NewIntObj(iTag));
     }
+    /* Bug fix (memory leak) : the list of the names was never freed */
+    Tcl_DecrRefCount(nameObj);
   
     return;
 };
 
 
+/*
+ * (2026-12-10) Shared empty rows and tag hash.
+ *
+ * BiotextNewTagCoords : new coordinates list of a tag, nrow rows, all
+ *   the shared empty list. A row is never modified in place (it was
+ *   already shared after a Tcl_DuplicateObj of the coordinates) : the
+ *   code that changes a row duplicates it first.
+ * BiotextRowCopy : copy of a row for a new coordinates list ; an empty
+ *   row becomes the shared empty list.
+ * BiotextInvalidateTagHash : to call whenever Tags[] indices or names
+ *   change (deletion, rebuild, clean) ; the hash is rebuilt by the next
+ *   GetIndexOfTag. A new tag is added to it directly.
+ */
+Tcl_Obj *
+BiotextNewTagCoords(Biotext *bioPtr, int nrow)
+{
+    Tcl_Obj *coordsObj;
+    Tcl_Obj **rows;
+    int i;
+
+    if (nrow <= 0) {
+	return Tcl_NewListObj(0, NULL);
+    }
+    rows = (Tcl_Obj **)ckalloc(nrow * sizeof(Tcl_Obj *));
+    for (i=0; i<nrow; i++) {
+	rows[i] = bioPtr->emptyRow;
+    }
+    coordsObj = Tcl_NewListObj(nrow, rows);
+    ckfree((char *)rows);
+
+    return coordsObj;
+}
+
+Tcl_Obj *
+BiotextRowCopy(Biotext *bioPtr, Tcl_Obj *rowObj)
+{
+    Tcl_Size len;
+
+    if (rowObj == bioPtr->emptyRow
+	|| (Tcl_ListObjLength(NULL, rowObj, &len) == TCL_OK && len == 0)) {
+	return bioPtr->emptyRow;
+    }
+    return Tcl_DuplicateObj(rowObj);
+}
+
+void
+BiotextInvalidateTagHash(Biotext *bioPtr)
+{
+    bioPtr->tagHashOk = 0;
+}
+
+static void
+BiotextRebuildTagHash(Biotext *bioPtr)
+{
+    Tcl_HashEntry *entry;
+    int i, isNew;
+
+    if (bioPtr->tagHashInit) {
+	Tcl_DeleteHashTable(&bioPtr->tagHash);
+    }
+    Tcl_InitHashTable(&bioPtr->tagHash, TCL_STRING_KEYS);
+    bioPtr->tagHashInit = 1;
+    for (i=0; i<bioPtr->nbTags; i++) {
+	if (bioPtr->Tags[i].tagName == NULL) {
+	    continue;
+	}
+	/* first index wins, like the linear search did */
+	entry = Tcl_CreateHashEntry(&bioPtr->tagHash, bioPtr->Tags[i].tagName, &isNew);
+	if (isNew) {
+	    Tcl_SetHashValue(entry, (ClientData)(intptr_t)i);
+	}
+    }
+    bioPtr->tagHashOk = 1;
+}
+
+static void
+BiotextAddTagToHash(Biotext *bioPtr, int iTag)
+{
+    Tcl_HashEntry *entry;
+    int isNew;
+
+    if (! bioPtr->tagHashOk) {
+	return;
+    }
+    entry = Tcl_CreateHashEntry(&bioPtr->tagHash, bioPtr->Tags[iTag].tagName, &isNew);
+    if (isNew) {
+	Tcl_SetHashValue(entry, (ClientData)(intptr_t)iTag);
+    }
+}
+
+
 int
 GetIndexOfTag(register Biotext *bioPtr,
 	      char *tagName,
-	      int mapOrtag) /* 0 if map, 1 if tag */ 
+	      int mapOrtag) /* 0 if map, 1 if tag */
 {
     int i, iTag, nelt;
-  
+
+    if (mapOrtag) {
+	Tcl_HashEntry *entry;
+
+	if (bioPtr->nbTags == 0) {
+	    return -1;
+	}
+	if (! bioPtr->tagHashOk) {
+	    BiotextRebuildTagHash(bioPtr);
+	}
+	entry = Tcl_FindHashEntry(&bioPtr->tagHash, tagName);
+	return (entry == NULL) ? -1 : (int)(intptr_t)Tcl_GetHashValue(entry);
+    }
+
     if (! mapOrtag) {
 	nelt = bioPtr->nbMapping;
     } else {
@@ -6496,7 +6710,7 @@ BiotextInsertGapsInTags(register Biotext *bioPtr,
 	rowObj[row] = Tcl_DuplicateObj(newObj);
 	bioPtr->Tags[i].coords = Tcl_NewListObj(0, NULL);
 	for (k=0; k<nrow; k++) {
-	    Tcl_ListObjAppendElement(interp, bioPtr->Tags[i].coords, Tcl_DuplicateObj(rowObj[k]));
+	    Tcl_ListObjAppendElement(interp, bioPtr->Tags[i].coords, BiotextRowCopy(bioPtr, rowObj[k]));
 	    /* Bug fix: same issue as the valObj[k]/valObj[k+1] case above.
 	     * rowObj[k] is a borrowed pointer into coordsObj's internal
 	     * list representation (from Tcl_ListObjGetElements); this
@@ -6713,20 +6927,14 @@ BiotextTagConfigSubCmd(Biotext *bioPtr,
 		bioPtr->nbTagsAlloc = 10;
 		bioPtr->Tags = (Tag *)ckalloc(bioPtr->nbTagsAlloc*sizeof(Tag));
 		for(i=0; i<bioPtr->nbTagsAlloc; i++) {
-		    (bioPtr->Tags[i]).coords = Tcl_NewListObj(0, NULL);
-		    for(j=0; j<bioPtr->nbSeqs; j++) {
-			Tcl_ListObjAppendElement(interp, bioPtr->Tags[i].coords, Tcl_NewListObj(0, NULL));
-		    }
+		    (bioPtr->Tags[i]).coords = BiotextNewTagCoords(bioPtr, bioPtr->nbSeqs);
 		}
 	    } else {
 		/* not enough place, realloc */
 		bioPtr->nbTagsAlloc += 10;
 		bioPtr->Tags = (Tag *)ckrealloc((char *)bioPtr->Tags, bioPtr->nbTagsAlloc*sizeof(Tag));
 		for(i=bioPtr->nbTagsAlloc-10; i<bioPtr->nbTagsAlloc; i++) {
-		    bioPtr->Tags[i].coords = Tcl_NewListObj(0, NULL);
-		    for(j=0; j<bioPtr->nbSeqs; j++) {
-			Tcl_ListObjAppendElement(interp, bioPtr->Tags[i].coords, Tcl_NewListObj(0, NULL));
-		    }
+		    bioPtr->Tags[i].coords = BiotextNewTagCoords(bioPtr, bioPtr->nbSeqs);
 		}
 	    }
 	}
@@ -6798,6 +7006,7 @@ BiotextTagConfigSubCmd(Biotext *bioPtr,
 	bioPtr->Tags[iTag].tagName = (char *)ckalloc((strlen(tagName)+1)*sizeof(char));
 	strcpy(bioPtr->Tags[iTag].tagName,tagName);
 	Tcl_ListObjAppendElement(interp, bioPtr->listTags, Tcl_NewIntObj(iTag));
+	BiotextAddTagToHash(bioPtr, iTag);
     }
     //DumpCoordsTag(bioPtr, "Fin TagConfig");
 #ifdef DEBUG_TAGCONFIGCMD
@@ -6878,7 +7087,7 @@ BiotextTagAddSubCmd(Biotext *bioPtr,
     if (nrow== 0) {
 	nrow = bioPtr->nbSeqs;
 	for (i=0; i<nrow; i++) {
-	    Tcl_ListObjAppendElement(interp, coordsObj, Tcl_NewListObj(0, NULL));
+	    Tcl_ListObjAppendElement(interp, coordsObj, bioPtr->emptyRow);
 	}
 	Tcl_ListObjGetElements(interp, coordsObj, &nrowSz, &rowObj);
 	nrow = (int)nrowSz;
@@ -6998,10 +7207,14 @@ BiotextTagRemoveSubCmd(Biotext *bioPtr,
 
     if (objc < 5) {
 	for (i=start; i<end; i++) {
-	    bioPtr->Tags[i].coords = Tcl_NewListObj(0, NULL);
-	    for(j=0; j<bioPtr->nbSeqs; j++) {
-		Tcl_ListObjAppendElement(interp, bioPtr->Tags[i].coords, Tcl_NewListObj(0, NULL));
+	    /* Bug fix (2026-12-10): the old coordinates were never
+	     * released : every "tag remove" (Ordalie : each redisplay,
+	     * EffaceWNomsWSeqs) leaked one Tcl_Obj per row and per tag,
+	     * 18 GB with 66 000 feature tags on 5 000 rows. */
+	    if (bioPtr->Tags[i].coords != NULL) {
+		Tcl_DecrRefCount(bioPtr->Tags[i].coords);
 	    }
+	    bioPtr->Tags[i].coords = BiotextNewTagCoords(bioPtr, bioPtr->nbSeqs);
 	}
 	//DumpCoordsTag(bioPtr, "REMOVE TAG");
 	goto done;
@@ -7106,7 +7319,7 @@ BiotextTagRemoveSubCmd(Biotext *bioPtr,
     }
     newObj = Tcl_NewListObj(0, NULL);
     for (i=0; i< nelt; i++) {
-	Tcl_ListObjAppendElement(interp, newObj, Tcl_DuplicateObj(eltObj[i]));
+	Tcl_ListObjAppendElement(interp, newObj, BiotextRowCopy(bioPtr, eltObj[i]));
     }
     bioPtr->Tags[iTag].coords = Tcl_DuplicateObj(newObj);
  			  
@@ -7179,15 +7392,30 @@ BiotextTagDeleteSubCmd(Biotext *bioPtr,
 	    }
 	}
 	ckfree((char *)bioPtr->Tags);
+	bioPtr->Tags = NULL;
       
 	bioPtr->nbTags = 0;
 	bioPtr->nbTagsAlloc = 0;
-	bioPtr->listTags = Tcl_NewListObj(0, NULL);
+	BiotextInvalidateTagHash(bioPtr);
+	BiotextSetListTags(bioPtr, Tcl_NewListObj(0, NULL));
     } else {
-	/* delete specific tags */
-	Tcl_Obj *tagObj;
-	int val, iObj;
-      
+	/* delete specific tags.
+	 * Performance (2026-12-10) : the tags to delete are marked, then
+	 * the display order list is compacted in one pass. Each name was
+	 * searched in the whole list, and removed from it, one by one.
+	 * All the names are checked before anything is changed (a wrong
+	 * name left the list and the table inconsistent). */
+	Tcl_Obj *newList, **elems;
+	Tcl_Size nelems;
+	char *del;
+	int val;
+
+	if (bioPtr->nbTags == 0) {
+	    Tcl_SetObjResult(interp, Tcl_ObjPrintf("tag named %s does not exists !", Tcl_GetString(objv[3])));
+	    return TCL_ERROR;
+	}
+	del = (char *)ckalloc(bioPtr->nbTags * sizeof(char));
+	memset(del, 0, bioPtr->nbTags * sizeof(char));
 	for(i=3; i<objc; i++) {
 	    tagName = Tcl_GetString(objv[i]);
 #ifdef DEBUG_TAGDELETECMD
@@ -7196,20 +7424,23 @@ BiotextTagDeleteSubCmd(Biotext *bioPtr,
 #endif
 	    iTag = GetIndexOfTag(bioPtr, tagName, 1);
 	    if (iTag == -1) {
+		ckfree(del);
 		Tcl_SetObjResult(interp, Tcl_ObjPrintf("tag named %s does not exists !", tagName));
 		return TCL_ERROR;
 	    }
-	    iObj = -1;
-	    for(j=0; j<bioPtr->nbTags; j++) {
-		Tcl_ListObjIndex(interp, bioPtr->listTags, j, &tagObj);
-		Tcl_GetIntFromObj(NULL, tagObj, &val);
-		if (val == iTag) {
-		    iObj = j;
-		    break;
-		}
-	    }
-	    Tcl_ListObjReplace(interp, bioPtr->listTags, iObj, 1, 0, NULL);
+	    del[iTag] = 1;
 	}
+	newList = Tcl_NewListObj(0, NULL);
+	Tcl_ListObjGetElements(NULL, bioPtr->listTags, &nelems, &elems);
+	for(j=0; j<(int)nelems; j++) {
+	    if (Tcl_GetIntFromObj(NULL, elems[j], &val) == TCL_OK
+		&& val >= 0 && val < bioPtr->nbTags && del[val]) {
+		continue;
+	    }
+	    Tcl_ListObjAppendElement(NULL, newList, elems[j]);
+	}
+	ckfree(del);
+	BiotextSetListTags(bioPtr, newList);
 	BiotextRebuildTagTable(bioPtr);
     }
   
@@ -7266,12 +7497,33 @@ BiotextTagNamesSubCmd(Biotext *bioPtr,
 	 * live: "tag names <any index>" always returned an empty list,
 	 * even for a position clearly inside a tagged zone (verified
 	 * against "tag ranges", which agreed the zone existed). */
-	for(k=0; k<bioPtr->nbTags; k++) {
-	    Tcl_ListObjIndex(interp, bioPtr->listTags, k, &tagObj);
-	    Tcl_GetIntFromObj(interp, tagObj, &iTag);
-	    for(i=0; i<bioPtr->nbSeqs; i++) {
+	/* Performance (2026-12-10) : only the row of the index is read.
+	 * All the rows of every tag were read, and only row r could
+	 * match : 0.8 s for 20000 tags, at each move of the mouse over
+	 * the sequences (Ordalie, ShowFeatureDescription). */
+	if (r < 0 || r >= bioPtr->nbSeqs) {
+	    Tcl_SetObjResult(interp, res);
+	    return TCL_OK;
+	}
+	/* (2026-12-11) the display order and the rows of each tag are read
+	 * as C arrays, and the rows without zone (the shared emptyRow) are
+	 * skipped at once : 37 -> 20 ms for 100000 tags, at each mouse move */
+	Tcl_Size nOrder, nRows;
+	Tcl_Obj **orderObjs, **rowObjs;
+	if (Tcl_ListObjGetElements(interp, bioPtr->listTags, &nOrder, &orderObjs) != TCL_OK) {
+	    return TCL_ERROR;
+	}
+	for(k=0; k<bioPtr->nbTags && k<nOrder; k++) {
+	    Tcl_GetIntFromObj(interp, orderObjs[k], &iTag);
+	    if (Tcl_ListObjGetElements(NULL, bioPtr->Tags[iTag].coords, &nRows, &rowObjs) != TCL_OK || r >= nRows) {
+		continue;
+	    }
+	    if (rowObjs[r] == bioPtr->emptyRow) {
+		continue;
+	    }
+	    for(i=r; i<=r; i++) {
 		r1 = r2 = i;
-		Tcl_ListObjIndex(interp, bioPtr->Tags[iTag].coords, i, &cseqObj);
+		cseqObj = rowObjs[i];
 		Tcl_ListObjLength(interp, cseqObj, &lenCoords);
 		for(j=0; j<lenCoords; j+=2) {
 		    Tcl_ListObjIndex(interp, cseqObj, j, &valObj);
@@ -7433,10 +7685,12 @@ BiotextTagRaiseSubCmd(Biotext *bioPtr,
 	return TCL_ERROR;
     }
 
+    /* Bug fix (memory leak) : the list was duplicated twice and
+     * neither the old one nor the copy was freed */
     tmpObj = Tcl_DuplicateObj(bioPtr->listTags);
     Tcl_ListObjReplace(interp, tmpObj, index, 1, 0, NULL);
-    Tcl_ListObjAppendElement(interp, tmpObj, Tcl_DuplicateObj(tagObj));
-    bioPtr->listTags = Tcl_DuplicateObj(tmpObj);
+    Tcl_ListObjAppendElement(interp, tmpObj, Tcl_NewIntObj(iTag));
+    BiotextSetListTags(bioPtr, tmpObj);
 
     return TCL_OK;
 }

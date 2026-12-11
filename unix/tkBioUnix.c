@@ -565,7 +565,11 @@ BiotextDrawAlignment(register Biotext *bioPtr,
 	//fflush(stderr);
       }
       
-      for(i=0; i<nelt; i++) {
+      /* (2026-12-10) only the visible rows : the loop went through
+       * every row of every tag on each redraw (5 000 rows x 66 000
+       * tags : 2.5 s per scroll step) ; rows outside
+       * startYCOri..finYCOri were skipped below anyway. */
+      for(i=MAX(0, startYCOri); i<nelt && i<=finYCOri; i++) {
 	/* Bug fix: this used to do
 	 *   tmpObj = Tcl_NewListObj(0, NULL);
 	 *   tmpObj = Tcl_DuplicateObj(eltObj[i]);

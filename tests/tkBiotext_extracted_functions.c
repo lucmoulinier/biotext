@@ -434,38 +434,51 @@ BiotextDeleteRows(register Biotext *bioPtr,
 		  int index) 
 {
     Tcl_Interp *interp = bioPtr->interp;
-    int i, j, k, nbs;
+    int k, nbs;
     Tcl_Obj *coordsObj;
   
     nbs = bioPtr->nbSeqs;
-    for (i=index; i<nbs-1; i++) {
-	bioPtr->SeqGrp[i] = bioPtr->SeqGrp[i+1];
-	strcpy(bioPtr->SeqMat[i], bioPtr->SeqMat[i+1]);
+    /* Performance: the rows after the deleted one used to be copied
+     * one by one (strcpy of the sequence and, with a mapping, one int
+     * per column), for each deleted row : cutting 4500 rows of 50000
+     * columns took 53 s. The deleted row is freed and the row pointers
+     * are shifted instead. */
+    ckfree((char *)bioPtr->SeqMat[index]);
+    if (bioPtr->nbMapping > 0) {
+	ckfree((char *)bioPtr->MapSeq[index]);
+    }
+    if (index < nbs-1) {
+	memmove(&bioPtr->SeqMat[index], &bioPtr->SeqMat[index+1],
+		(size_t)(nbs-1-index)*sizeof(char *));
+	memmove(&bioPtr->SeqGrp[index], &bioPtr->SeqGrp[index+1],
+		(size_t)(nbs-1-index)*sizeof(int));
 	if (bioPtr->nbMapping > 0) {
-	    for (j=0; j<bioPtr->lgSeqs; j++) {
-		bioPtr->MapSeq[i][j] = bioPtr->MapSeq[i+1][j];
-	    }
+	    memmove(&bioPtr->MapSeq[index], &bioPtr->MapSeq[index+1],
+		    (size_t)(nbs-1-index)*sizeof(int *));
 	}
     }
 
+    /* Bug fix (memory leak, performance): each tag's coords were
+     * duplicated twice and neither the old list nor the intermediate
+     * copy was freed. The row is now removed in place (the coords are
+     * owned by the widget only, never returned as they are). */
     if (bioPtr->Tags != NULL) {
 	for(k=0; k<bioPtr->nbTags; k++) {
-	    coordsObj = Tcl_DuplicateObj(bioPtr->Tags[k].coords);
+	    coordsObj = bioPtr->Tags[k].coords;
+	    if (coordsObj == NULL) {
+		continue;
+	    }
+	    if (Tcl_IsShared(coordsObj)) {
+		Tcl_Obj *dupObj = Tcl_DuplicateObj(coordsObj);
+		Tcl_DecrRefCount(coordsObj);
+		coordsObj = dupObj;
+		bioPtr->Tags[k].coords = coordsObj;
+	    }
 	    Tcl_ListObjReplace(interp, coordsObj, index, 1, 0, NULL);
-	    bioPtr->Tags[k].coords = Tcl_DuplicateObj(coordsObj);
 	}
     }
 
-    /* Bug fix (memory leak): after the shift loop above, the buffers at
-     * the old last row index (nbs-1) still hold their own allocation
-     * (a duplicate of the row before them); nothing else points to it
-     * anymore once the pointer arrays are shrunk below. Free them here
-     * before shrinking bioPtr->SeqMat / bioPtr->MapSeq, otherwise this
-     * allocation is silently leaked on every row deletion. */
-    ckfree((char *)bioPtr->SeqMat[nbs-1]);
-    if (bioPtr->nbMapping > 0) {
-	ckfree((char *)bioPtr->MapSeq[nbs-1]);
-    }
+    /* (the deleted row was freed above) */
 
     bioPtr->nbSeqs -= 1;
   
