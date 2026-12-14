@@ -637,3 +637,11 @@ rien n'a change depuis (CONTENT_CHANGED, mis par BiotextEventuallyRedraw) :
 6,5 ms. Pas sous Aqua (TK_NO_DOUBLE_BUFFERING defini par Tk). "clean" ne
 demandait pas de redessin : l'ancien alignement restait affiche jusqu'au
 changement suivant. Test : tests/test_cache_expose.tcl.
+
+Bug n. 79 (2026-12-14, test de charge d'Ordalie sous Windows) : le correctif
+de fuite du dessin des tags (unix/tkBioUnix.c) n'avait ete reporte qu'a moitie
+dans win/tkBioWin.c. BiotextDrawAlignment copiait chaque ligne de chaque tag
+visible (Tcl_DuplicateObj) sans jamais liberer la copie : 78,6 Mo perdus a
+chaque pas de defilement avec 32 853 tags et 50 lignes visibles (Ordalie
+monte a 37 Go). La ligne est lue directement, sans copie, comme sous Unix :
+memoire stable, 21 ms par pas au lieu de 64 ms.

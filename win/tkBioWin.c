@@ -431,7 +431,7 @@ BiotextDrawAlignment(register Biotext *bioPtr,
     int iTag, ic, r1, r2, c1, c2;
     Tcl_Size nelt, len;
     int startXCOri, finXCOri, startYCOri, finYCOri;
-    Tcl_Obj *tagObj, *valObj, *tmpObj;
+    Tcl_Obj *tagObj, *valObj;
     Tcl_Obj **eltObj;
     
     startXCOri = startXC;
@@ -458,16 +458,14 @@ BiotextDrawAlignment(register Biotext *bioPtr,
       
       /* (2026-12-10) only the visible rows, see tkBioUnix.c */
       for(i=MAX(0, startYCOri); i<nelt && i<=finYCOri; i++) {
-	/* Bug fix: same dead-store leak already found and fixed in the
-	 * Unix equivalent of this file (tkBioUnix.c) -- the
-	 * Tcl_NewListObj(0, NULL) result was immediately discarded and
-	 * overwritten by the Tcl_DuplicateObj() call right after,
-	 * leaking one Tcl_Obj per tagged row on every single screen
-	 * redraw (scroll, resize, edit...). */
-	tmpObj = Tcl_DuplicateObj(eltObj[i]);
-	if (Tcl_ListObjLength(interp, tmpObj, &len) != TCL_OK) {
-	  //fprintf(stderr, "\nCan't get length of obj %d\n",i);
-	  //fflush(stderr);
+	/* (2026-12-14) Bug fix, same as tkBioUnix.c: the row was copied
+	 * with Tcl_DuplicateObj() and the copy was never released (no
+	 * Tcl_DecrRefCount), leaking one list object per tag and per
+	 * visible row on every redraw: with 32 853 tags and 50 visible
+	 * rows, 78.6 MB per scroll step (typique test, 2026-12-14). The
+	 * row is only read here and stays alive (owned by
+	 * Tag[iTag].coords) during the drawing: no copy is needed. */
+	if (Tcl_ListObjLength(interp, eltObj[i], &len) != TCL_OK) {
 	  continue;
 	}
 	if (len <= 0) {
@@ -475,9 +473,9 @@ BiotextDrawAlignment(register Biotext *bioPtr,
 	}
 	
 	for(j=0; j<len; j+=2) {
-	  Tcl_ListObjIndex(interp, tmpObj, j, &valObj);
+	  Tcl_ListObjIndex(interp, eltObj[i], j, &valObj);
 	  Tcl_GetIntFromObj(interp, valObj, &c1);
-	  Tcl_ListObjIndex(interp, tmpObj, j+1, &valObj);
+	  Tcl_ListObjIndex(interp, eltObj[i], j+1, &valObj);
 	  Tcl_GetIntFromObj(interp, valObj, &c2);
 
 	  r1 = r2 = i;
