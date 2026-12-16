@@ -645,3 +645,15 @@ visible (Tcl_DuplicateObj) sans jamais liberer la copie : 78,6 Mo perdus a
 chaque pas de defilement avec 32 853 tags et 50 lignes visibles (Ordalie
 monte a 37 Go). La ligne est lue directement, sans copie, comme sous Unix :
 memoire stable, 21 ms par pas au lieu de 64 ms.
+
+2026-12-16 (GRAVE, plantage) : position de defilement au-dela de la fin.
+Apres "sequences" avec un alignement plus court (ou moins de lignes),
+leftIndex et topIndex gardaient leur valeur. BiotextDrawAlignment calculait
+un nombre de colonnes visibles negatif, donne a strncpy : core dump (Ordalie,
+retour a une instance plus courte quand on est a droite de l'alignement).
+Corrige dans BiotextDisplay, avant tout dessin, pour toutes les commandes et
+tous les systemes. Test : tests/test_vue_apres_sequences.tcl.
+
+Meme jour (plantage) : "map on", "clean", puis "sequences" sans redonner de
+"mapping". L indicateur restait actif sans table de couleurs : MapSeq NULL lu
+par BiotextDrawAlignment. Verifie dans les trois couches (unix, win, macos).

@@ -46,6 +46,7 @@
 !/tests/test_realistic_msa.tcl
 !/tests/test_tag_insert_push.tcl
 !/tests/test_viewport.tcl
+!/tests/test_vue_apres_sequences.tcl
 !/tests/test_widget.tcl
 !/tests/aqua_run.tcl
 !/tests/aqua_visual.tcl

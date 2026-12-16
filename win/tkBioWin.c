@@ -355,7 +355,9 @@ BiotextDrawAlignment(register Biotext *bioPtr,
   hc = bioPtr->charHeight;
     
   yP = bioPtr->borderWidth;
-  if (! (bioPtr->flags & MAP_RESIDUES)) {
+  /* (2026-12-16) after "clean" the map flag is still on, without any
+   * mapping : MapSeq is NULL (SIGSEGV) */
+  if (! (bioPtr->flags & MAP_RESIDUES) || MapSeq == NULL || Map == NULL) {
     /*
      * No mapping applied
      * Use defaults foreground and background colors

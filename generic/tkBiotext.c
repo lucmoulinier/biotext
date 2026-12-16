@@ -1073,6 +1073,27 @@ BiotextDisplay(ClientData clientData)
 	return;
     }
   
+    /* Bug fix (2026-12-16): the view was not adjusted when the alignment
+     * became shorter or had less rows ("sequences" with an other
+     * alignment, "delchars", "cut" ...). With leftIndex beyond the last
+     * column, BiotextDrawAlignment had a negative number of visible
+     * columns, given to strncpy() : SIGSEGV (Ordalie, back to a shorter
+     * instance when scrolled to the right). Checked here, before any
+     * drawing, for every command and every platform. */
+    {
+	int maxLeft = MAX(0, bioPtr->lgSeqs - bioPtr->widthChar);
+	int maxTop  = MAX(0, bioPtr->nbSeqs - bioPtr->heightChar);
+
+	if (bioPtr->leftIndex < 0 || bioPtr->leftIndex > maxLeft) {
+	    bioPtr->leftIndex = MIN(MAX(0, bioPtr->leftIndex), maxLeft);
+	    bioPtr->flags |= UPDATE_SCROLLBAR | CONTENT_CHANGED;
+	}
+	if (bioPtr->topIndex < 0 || bioPtr->topIndex > maxTop) {
+	    bioPtr->topIndex = MIN(MAX(0, bioPtr->topIndex), maxTop);
+	    bioPtr->flags |= UPDATE_SCROLLBAR | CONTENT_CHANGED;
+	}
+    }
+
     /*
      * Update scrollbars if that's needed.
      */
