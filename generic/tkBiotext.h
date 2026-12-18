@@ -435,6 +435,8 @@ static int BiotextAddSeqsCmd(Biotext *bioPtr,
 		      int objc, 
 		      Tcl_Obj * const objv[]);
 static int *MapOneSequence(Biotext *bioPtr, char *seq);
+static void BiotextMapIndex(Biotext *bioPtr, int *mapOf);
+static void BiotextMapRow(const int *mapOf, const char *seq, int len, int *map);
 static void MapSequences(Biotext *bioPtr);
 static int BiotextMappingCmd(Biotext *bioPtr,
 		      Tcl_Interp *, 
@@ -652,6 +654,7 @@ int DLLEXPORT Biotext_Init(Tcl_Interp *interp);
 #define MAP_RESIDUES            0x80
 #define TAG_ALIGNMENT           0x100
 #define CONTENT_CHANGED         0x200   /* (2026-12-11) cachePm no longer shows the widget */
+#define MAP_CLEANED             0x400   /* (2026-12-17) "map clean" : MapSeq does not follow the sequences */
 
 
 static const char *const stateStrings[] = {

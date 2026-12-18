@@ -1887,7 +1887,9 @@ BiotextSequencesCmd(Biotext *bioPtr,
 		    int objc,
 		    Tcl_Obj * const objv[]) 
 {
-    int i, nseq, slen;
+    int i, nseq, slen, oldNb, oldLg, mapOf[256];
+    char **oldSeq;
+    int **oldMapSeq;
     Tcl_Obj **OSeqMat;
     Tcl_Size nseqSz, slenSz;
 
@@ -1903,19 +1905,71 @@ BiotextSequencesCmd(Biotext *bioPtr,
     }
   
     /*
+     * Checks. Done before the cleaning since 2026-12-17 : on error the
+     * widget was left without its sequences, nbSeqs unchanged.
+     */
+    /* sequence length , WITHOUT \0 */
+    Tcl_GetStringFromObj(OSeqMat[0],&slenSz);
+    slen = (int)slenSz;
+    /* Bug fix: "slen <= 1" also rejected perfectly valid length-1
+     * sequences, while the error message only mentions length 0.
+     * Match the check to the stated intent. */
+    if (slen <= 0) {
+	Tcl_SetObjResult(interp, Tcl_ObjPrintf("Sequences of length 0 !"));
+	return TCL_ERROR;
+    }
+    /* Bug fix: only OSeqMat[0]'s length was ever checked. Every row is
+     * then allocated to exactly (slen+1) bytes and filled with
+     * strcpy(bioPtr->SeqMat[i], Tcl_GetString(OSeqMat[i])) below,
+     * without ever verifying that every other sequence has that same
+     * length -- a multiple-sequence alignment widget requires all
+     * rows to have equal length anyway, and a longer sequence at any
+     * index other than 0 (a very plausible mistake, e.g. pasting an
+     * unaligned FASTA file) overflowed that (slen+1)-sized heap
+     * buffer via strcpy. Validate all lengths up front instead. */
+    for (i=1; i<nseq; i++) {
+	int leni;
+	Tcl_Size leniSz;
+	Tcl_GetStringFromObj(OSeqMat[i], &leniSz);
+	leni = (int)leniSz;
+	if (leni != slen) {
+	    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
+		"all sequences must have the same length (sequence #%d has length %d, expected %d)",
+		i, leni, slen));
+	    return TCL_ERROR;
+	}
+    }
+
+    /*
      * cleaning 
      */
+    /* Performance (2026-12-17): the rows of the sequences displayed until
+     * now are used again when the new ones have the same length. They were
+     * freed then allocated again (1.2 GB for 5000 x 50000 : 1 s in page
+     * faults), each time Ordalie changes of instance. */
+    oldSeq    = NULL;
+    oldMapSeq = NULL;
+    oldNb     = 0;
+    oldLg     = 0;
     //BiotextInitBuffer(bioPtr,0);
     if (bioPtr->SeqMat != NULL) {
- 	for (i=0; i < bioPtr->nbSeqs; i++) {
-	    ckfree((char *)bioPtr->SeqMat[i]);
-	    if (bioPtr->nbMapping > 0) {
-		ckfree((char *)bioPtr->MapSeq[i]);
+ 	oldSeq = bioPtr->SeqMat;
+	oldNb  = bioPtr->nbSeqs;
+	oldLg  = bioPtr->lgSeqs;
+	if (bioPtr->nbMapping > 0) {
+	    oldMapSeq = bioPtr->MapSeq;
+	}
+	/* rows that can not be used again */
+	for (i=(oldLg == slen ? nseq : 0); i<oldNb; i++) {
+	    ckfree((char *)oldSeq[i]);
+	    if (oldMapSeq != NULL) {
+		ckfree((char *)oldMapSeq[i]);
 	    }
 	}
-	ckfree((char *)bioPtr->SeqMat);
-	if (bioPtr->nbMapping > 0) {
-	    ckfree((char *)bioPtr->MapSeq);
+	if (oldLg != slen) {
+	    oldNb = 0;
+	} else if (oldNb > nseq) {
+	    oldNb = nseq;
 	}
 	ckfree((char *)bioPtr->SeqGrp);
 	if (bioPtr->Tags != NULL) {
@@ -1961,41 +2015,6 @@ BiotextSequencesCmd(Biotext *bioPtr,
 	//bioPtr->nbMapping = 0;
     }
 
-    /*
-     * Arrays allocation 
-     */
-    /* sequence length , WITHOUT \0 */
-    Tcl_GetStringFromObj(OSeqMat[0],&slenSz);
-    slen = (int)slenSz;
-    /* Bug fix: "slen <= 1" also rejected perfectly valid length-1
-     * sequences, while the error message only mentions length 0.
-     * Match the check to the stated intent. */
-    if (slen <= 0) {
-	Tcl_SetObjResult(interp, Tcl_ObjPrintf("Sequences of length 0 !"));
-	return TCL_ERROR;
-    }
-    /* Bug fix: only OSeqMat[0]'s length was ever checked. Every row is
-     * then allocated to exactly (slen+1) bytes and filled with
-     * strcpy(bioPtr->SeqMat[i], Tcl_GetString(OSeqMat[i])) below,
-     * without ever verifying that every other sequence has that same
-     * length -- a multiple-sequence alignment widget requires all
-     * rows to have equal length anyway, and a longer sequence at any
-     * index other than 0 (a very plausible mistake, e.g. pasting an
-     * unaligned FASTA file) overflowed that (slen+1)-sized heap
-     * buffer via strcpy. Validate all lengths up front instead. */
-    for (i=1; i<nseq; i++) {
-	int leni;
-	Tcl_Size leniSz;
-	Tcl_GetStringFromObj(OSeqMat[i], &leniSz);
-	leni = (int)leniSz;
-	if (leni != slen) {
-	    Tcl_SetObjResult(interp, Tcl_ObjPrintf(
-		"all sequences must have the same length (sequence #%d has length %d, expected %d)",
-		i, leni, slen));
-	    return TCL_ERROR;
-	}
-    }
-
     /* Allocate and fill sequences array */
 #ifdef DEBUG_SEQUENCESCMD
     fprintf(stderr, "\n== in BiotextSequenceseCmd =========\n");
@@ -2006,8 +2025,15 @@ BiotextSequencesCmd(Biotext *bioPtr,
 #endif
     bioPtr->SeqMat = (char **)ckalloc(nseq*sizeof(char *));
     for (i=0; i<nseq; i++) {
-	bioPtr->SeqMat[i] = (char *)ckalloc((slen+1)*sizeof(char));
+	if (i < oldNb) {
+	    bioPtr->SeqMat[i] = oldSeq[i];
+	} else {
+	    bioPtr->SeqMat[i] = (char *)ckalloc((slen+1)*sizeof(char));
+	}
 	strcpy(bioPtr->SeqMat[i],Tcl_GetString(OSeqMat[i]));
+    }
+    if (oldSeq != NULL) {
+	ckfree((char *)oldSeq);
     }
     //DumpNullChar(bioPtr);
     bioPtr->nbSeqs  = nseq;
@@ -2020,8 +2046,21 @@ BiotextSequencesCmd(Biotext *bioPtr,
     }
 
     if (bioPtr->nbMapping > 0) {
-	MapSequences(bioPtr);
-    }  
+	BiotextMapIndex(bioPtr, mapOf);
+	bioPtr->MapSeq = (int **)ckalloc(nseq*sizeof(int *));
+	for (i=0; i<nseq; i++) {
+	    if (oldMapSeq != NULL && i < oldNb) {
+		bioPtr->MapSeq[i] = oldMapSeq[i];
+	    } else {
+		bioPtr->MapSeq[i] = (int *)ckalloc(slen*sizeof(int));
+	    }
+	    BiotextMapRow(mapOf, bioPtr->SeqMat[i], slen, bioPtr->MapSeq[i]);
+	}
+	bioPtr->flags &= ~MAP_CLEANED;
+    }
+    if (oldMapSeq != NULL) {
+	ckfree((char *)oldMapSeq);
+    }
 
     /* As the widget is filled, initialilze the cursor position to the top left corner */
     bioPtr->currentR = 0;
@@ -2059,8 +2098,8 @@ BiotextMappingCmd(register Biotext *bioPtr,
 		  int objc,
 		  Tcl_Obj * const objv[]) 
 {
-    int i, j, nmap, isSpace, isPoint, nInit;
-    char *tmp;
+    int i, j, nmap, isSpace, isPoint, nInit, same, oldNb;
+    char *tmp, *oldMap;
     Tcl_Obj **OMap, **OneE;
     Tk_Window tkwin = bioPtr->tkwin;
     XColor *Cfg, *Cbg;
@@ -2073,6 +2112,18 @@ BiotextMappingCmd(register Biotext *bioPtr,
 
     Tcl_ListObjGetElements(interp,objv[2],&nmapSz,&OMap);
     nmap = (int)nmapSz;
+
+    /* Performance (2026-12-17): characters of the mapping in use, to
+     * know below if only the colors change (see "same") */
+    oldMap = NULL;
+    oldNb  = 0;
+    if (bioPtr->Mapping != NULL && bioPtr->nbMapping > 0) {
+	oldNb  = bioPtr->nbMapping;
+	oldMap = (char *)ckalloc(oldNb*sizeof(char));
+	for (i=0; i<oldNb; i++) {
+	    oldMap[i] = bioPtr->Mapping[i].smap;
+	}
+    }
   
     /* Bug fix: the previous mapping table was freed with a plain
      * ckfree() of the outer array, without ever releasing each
@@ -2100,6 +2151,9 @@ BiotextMappingCmd(register Biotext *bioPtr,
     bioPtr->nbMapping = 0;
 
     if(nmap == 0) {
+	if (oldMap != NULL) {
+	    ckfree(oldMap);
+	}
 	return TCL_OK;
     }  
 
@@ -2178,13 +2232,34 @@ BiotextMappingCmd(register Biotext *bioPtr,
     }  
 #endif
   
-    if (bioPtr->SeqMat != NULL) {
+    /* Performance (2026-12-17): MapSeq holds, for each residue, its
+     * index in Mapping[]. It only depends on the characters of the
+     * mapping and on their order, not on the colors: with the same
+     * characters as before it is still right. All the cells were mapped
+     * again (4 s for 5000 x 50000) each time Ordalie gives the colors,
+     * usually the same ones, when the instance changes. After a
+     * "map clean" MapSeq does not follow the sequences any more. */
+    same = (oldMap != NULL && oldNb == nmap && bioPtr->MapSeq != NULL
+	    && ! (bioPtr->flags & MAP_CLEANED));
+    for (i=0; same && i<nmap; i++) {
+	if (oldMap[i] != bioPtr->Mapping[i].smap) {
+	    same = 0;
+	}
+    }
+    if (oldMap != NULL) {
+	ckfree(oldMap);
+    }
+
+    if (bioPtr->SeqMat != NULL && ! same) {
 	MapSequences(bioPtr);
     }
   
     return TCL_OK;
 
   mappingError:
+    if (oldMap != NULL) {
+	ckfree(oldMap);
+    }
     for (i=0; i<nInit; i++) {
 	if (bioPtr->Mapping[i].Cfg != NULL) {
 	    Tk_FreeColor(bioPtr->Mapping[i].Cfg);
@@ -2203,48 +2278,76 @@ BiotextMappingCmd(register Biotext *bioPtr,
 }
 
 
-static int 
-*MapOneSequence(Biotext *bioPtr,
-		char *seq)
+/*
+ * BiotextMapIndex : index in Mapping[] of each of the 256 characters.
+ * BiotextMapRow   : row of MapSeq of one sequence of len characters.
+ *
+ * Performance (2026-12-17): the mapping was searched from its start for
+ * each residue (4 s for 5000 x 50000).
+ */
+static void
+BiotextMapIndex(Biotext *bioPtr,
+		int *mapOf)
 {
-    int i, k, pt, len, defaultMap;
-    int *map;
+    int k, defaultMap;
 
-    len = strlen(seq);
-    map = (int *)ckalloc(len*sizeof(int));
-
-    /* Bug fix: kept as a 2-argument function to match the prototype in
-     * tkBiotext.h (this is a shared, cross-platform header, also used
-     * by tkBioWin.c). The fallback index for unmapped characters (see
-     * below) is now resolved internally instead of via an extra
-     * parameter. GetIndexOfTag(".", 0) is guaranteed to succeed once
+    /* GetIndexOfTag(".", 0) is guaranteed to succeed once
      * bioPtr->nbMapping > 0, since BiotextMappingCmd() validates that
-     * '.' is defined before ever calling MapSequences()/this function. */
+     * '.' is defined before any sequence is mapped. */
     defaultMap = GetIndexOfTag(bioPtr, ".", 0);
     if (defaultMap == -1) {
 	defaultMap = 0;
     }
 
-    for(i=0; i<len; i++) {
-	pt = -1;
-	for (k=0; k<bioPtr->nbMapping; k++) {
-	    if (seq[i] == bioPtr->Mapping[k].smap) {
-		pt = k;
-		break;
-	    }
-	}
-	/* Bug fix: a character not covered by the mapping table (the
-	 * mapping is only guaranteed to define '.' and ' ', not every
-	 * possible residue/symbol that might appear in a sequence) used
-	 * to store -1 here. That -1 is later used as an index into
-	 * Mapping[] while drawing (Map[k].fg/bg/...), an out-of-bounds
-	 * (negative) array access. Fall back to a known-valid entry
-	 * instead. */
-	if (pt == -1) {
-	    pt = defaultMap;
-	}
-	map[i] = pt;
+    /* Bug fix: a character not covered by the mapping table (the
+     * mapping is only guaranteed to define '.' and ' ', not every
+     * possible residue/symbol that might appear in a sequence) used
+     * to store -1 here. That -1 is later used as an index into
+     * Mapping[] while drawing (Map[k].fg/bg/...), an out-of-bounds
+     * (negative) array access. Fall back to a known-valid entry
+     * instead. */
+    for (k=0; k<256; k++) {
+	mapOf[k] = defaultMap;
     }
+    /* from the end : when a character is there twice, its first entry
+     * is used */
+    for (k=bioPtr->nbMapping-1; k>=0; k--) {
+	mapOf[(unsigned char)bioPtr->Mapping[k].smap] = k;
+    }
+
+    return;
+}
+
+
+static void
+BiotextMapRow(const int *mapOf,
+	      const char *seq,
+	      int len,
+	      int *map)
+{
+    int i;
+
+    for (i=0; i<len; i++) {
+	map[i] = mapOf[(unsigned char)seq[i]];
+    }
+
+    return;
+}
+
+
+static int 
+*MapOneSequence(Biotext *bioPtr,
+		char *seq)
+{
+    int len, mapOf[256];
+    int *map;
+
+    /* (2-argument function, as its prototype in tkBiotext.h, a header
+     * shared with tkBioWin.c) */
+    len = strlen(seq);
+    map = (int *)ckalloc(len*sizeof(int));
+    BiotextMapIndex(bioPtr, mapOf);
+    BiotextMapRow(mapOf, seq, len, map);
 
     return map;
 }
@@ -2268,6 +2371,7 @@ MapSequences(Biotext *bioPtr)
     for (i=0;i<bioPtr->nbSeqs;i++) {	
 	bioPtr->MapSeq[i] = MapOneSequence(bioPtr, bioPtr->SeqMat[i]);
     }
+    bioPtr->flags &= ~MAP_CLEANED;
   
     return;
 }
@@ -2340,6 +2444,7 @@ BiotextMapCmd(Biotext *bioPtr,
 		    bioPtr->MapSeq[i][j] = defaultMap;
 		}
 	    }
+	    bioPtr->flags |= MAP_CLEANED;
 	}
     } else {
 	if (Tcl_GetBooleanFromObj(interp, objv[2], &zebool) != TCL_OK) {
@@ -3471,7 +3576,10 @@ BiotextInsertRows(register Biotext *bioPtr,
     for (i=start; i<stop2; i++) {
 	bioPtr->SeqGrp[i] = 0;
 	for (j=0; j<bioPtr->lgSeqs; j++) {
-	    bioPtr->SeqMat[i][j] = iMap;
+	    /* Bug fix (2026-12-17): iMap, the index in the mapping, was
+	     * written here as the character (a control character, seen
+	     * with "output"). */
+	    bioPtr->SeqMat[i][j] = ' ';
 	    if (bioPtr->nbMapping > 0) {
 		bioPtr->MapSeq[i][j] = iMap;
 	    }
@@ -4760,7 +4868,7 @@ BiotextPasteCmd(register Biotext *bioPtr,
 		int objc,
 		Tcl_Obj * const objv[]) 
 {
-    int idx, i, j, k, diff;
+    int idx, i, j, k, diff, mapOf[256];
     char *res;
 
     if (objc != 3) {
@@ -4828,13 +4936,17 @@ BiotextPasteCmd(register Biotext *bioPtr,
     }
   
     /* Fill newly inserted rows */
+    if (bioPtr->nbMapping > 0) {
+	BiotextMapIndex(bioPtr, mapOf);
+    }
     for (i=idx+1,k=bioPtr->nbSeqsCache-1; k>=0; i++,k--) {
 	bioPtr->SeqGrp[i] = bioPtr->SeqGrpCache[k];
 	strcpy(bioPtr->SeqMat[i], bioPtr->SeqMatCache[k]);
 	if (bioPtr->nbMapping > 0) {
-	    for (j=0; j<bioPtr->lgSeqs; j++) {
-		bioPtr->MapSeq[i][j] = bioPtr->MapSeqCache[k][j];
-	    }
+	    /* (2026-12-17) from the characters : the mapping may have
+	     * changed since the copy, and "mapping" with the same
+	     * characters does not map the rows again */
+	    BiotextMapRow(mapOf, bioPtr->SeqMat[i], bioPtr->lgSeqs, bioPtr->MapSeq[i]);
 	}
     }
 

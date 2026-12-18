@@ -1,3 +1,53 @@
+/* ==== BiotextMapIndex (from line 2289) ==== */
+static void
+BiotextMapIndex(Biotext *bioPtr,
+		int *mapOf)
+{
+    int k, defaultMap;
+
+    /* GetIndexOfTag(".", 0) is guaranteed to succeed once
+     * bioPtr->nbMapping > 0, since BiotextMappingCmd() validates that
+     * '.' is defined before any sequence is mapped. */
+    defaultMap = GetIndexOfTag(bioPtr, ".", 0);
+    if (defaultMap == -1) {
+	defaultMap = 0;
+    }
+
+    /* Bug fix: a character not covered by the mapping table (the
+     * mapping is only guaranteed to define '.' and ' ', not every
+     * possible residue/symbol that might appear in a sequence) used
+     * to store -1 here. That -1 is later used as an index into
+     * Mapping[] while drawing (Map[k].fg/bg/...), an out-of-bounds
+     * (negative) array access. Fall back to a known-valid entry
+     * instead. */
+    for (k=0; k<256; k++) {
+	mapOf[k] = defaultMap;
+    }
+    /* from the end : when a character is there twice, its first entry
+     * is used */
+    for (k=bioPtr->nbMapping-1; k>=0; k--) {
+	mapOf[(unsigned char)bioPtr->Mapping[k].smap] = k;
+    }
+
+    return;
+}
+
+/* ==== BiotextMapRow (from line 2323) ==== */
+static void
+BiotextMapRow(const int *mapOf,
+	      const char *seq,
+	      int len,
+	      int *map)
+{
+    int i;
+
+    for (i=0; i<len; i++) {
+	map[i] = mapOf[(unsigned char)seq[i]];
+    }
+
+    return;
+}
+
 /* ==== BiotextInsertCols (from line 3092) ==== */
 static int
 BiotextInsertCols(register Biotext *bioPtr,
@@ -237,7 +287,10 @@ BiotextInsertRows(register Biotext *bioPtr,
     for (i=start; i<stop2; i++) {
 	bioPtr->SeqGrp[i] = 0;
 	for (j=0; j<bioPtr->lgSeqs; j++) {
-	    bioPtr->SeqMat[i][j] = iMap;
+	    /* Bug fix (2026-12-17): iMap, the index in the mapping, was
+	     * written here as the character (a control character, seen
+	     * with "output"). */
+	    bioPtr->SeqMat[i][j] = ' ';
 	    if (bioPtr->nbMapping > 0) {
 		bioPtr->MapSeq[i][j] = iMap;
 	    }
@@ -661,7 +714,7 @@ BiotextPasteCmd(register Biotext *bioPtr,
 		int objc,
 		Tcl_Obj * const objv[]) 
 {
-    int idx, i, j, k, diff;
+    int idx, i, j, k, diff, mapOf[256];
     char *res;
 
     if (objc != 3) {
@@ -729,13 +782,14 @@ BiotextPasteCmd(register Biotext *bioPtr,
     }
   
     /* Fill newly inserted rows */
+    if (bioPtr->nbMapping > 0) {
+	BiotextMapIndex(bioPtr, mapOf);
+    }
     for (i=idx+1,k=bioPtr->nbSeqsCache-1; k>=0; i++,k--) {
 	bioPtr->SeqGrp[i] = bioPtr->SeqGrpCache[k];
 	strcpy(bioPtr->SeqMat[i], bioPtr->SeqMatCache[k]);
 	if (bioPtr->nbMapping > 0) {
-	    for (j=0; j<bioPtr->lgSeqs; j++) {
-		bioPtr->MapSeq[i][j] = bioPtr->MapSeqCache[k][j];
-	    }
+	    BiotextMapRow(mapOf, bioPtr->SeqMat[i], bioPtr->lgSeqs, bioPtr->MapSeq[i]);
 	}
     }
 

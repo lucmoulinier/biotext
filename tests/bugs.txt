@@ -657,3 +657,17 @@ tous les systemes. Test : tests/test_vue_apres_sequences.tcl.
 Meme jour (plantage) : "map on", "clean", puis "sequences" sans redonner de
 "mapping". L indicateur restait actif sans table de couleurs : MapSeq NULL lu
 par BiotextDrawAlignment. Verifie dans les trois couches (unix, win, macos).
+
+2026-12-17 (vitesse, alignement de 5 000 sequences x 50 000 colonnes) :
+- le caractere de chaque case etait cherche dans la table des couleurs par une
+  boucle : table directe de 256 entrees (BiotextMapIndex). "sequences" : 5,2 s
+  -> 1,05 s, et 0,22 s quand les lignes deja en memoire ont la bonne longueur
+  (elles sont reutilisees) ;
+- "mapping" avec les memes lettres dans le meme ordre (seules les couleurs
+  changent) ne recalcule plus les cases : 4,7 s -> 0 ;
+- "insert rows" mettait dans les lignes ajoutees le numero de la case au lieu
+  d un espace (caractere de controle invisible) ; "paste" : les lignes collees
+  sont codees d apres leurs caracteres, meme si la table a change entre temps ;
+- "sequences" avec des longueurs differentes est refuse avant de vider le
+  widget : il garde son contenu (avant, plantage possible ensuite).
+Test : tests/test_mapping_sequences.tcl.

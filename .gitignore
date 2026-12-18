@@ -54,6 +54,7 @@
 !/tests/test_tag_delete.tcl
 !/tests/test_tags_nombreux.tcl
 !/tests/test_cache_expose.tcl
+!/tests/test_mapping_sequences.tcl
 !/tests/test_biotext.c
 !/tests/test_biotext_min.h
 !/tests/tkBiotext_extracted_functions.c
